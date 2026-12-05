@@ -40,6 +40,12 @@ assert.equal(defaultFallback("claude-opus-5-5", active), "gpt-5.6");
 assert.equal(defaultFallback("gpt-5.6", active), "claude-sonnet-5-5");
 assert.equal(defaultFallback("claude-opus-5-5", []), undefined);
 assert.equal(defaultFallback("gemini-2.5-flash", active), undefined);
+// wait for an engine that is really usable: Codex's 5-hour window resets in 1 h but its week only in 50 h, Claude in 3 h → 3 h
+{
+  const qq = { claude: { fiveHour: { pct: 100, resetsAt: now + 3*H }, week: null, updated: now },
+    codex: { primary: { pct: 100, resetsAt: now + 1*H }, secondary: { pct: 100, resetsAt: now + 50*H }, updated: now } };
+  assert.deepEqual(decideFallback({ current: "claude-opus-5-5", primary: "claude-opus-5-5", fallback: "gpt-5.5-codex", quota: qq, now, switches: 0 }), { kind: "wait", until: now + 3*H });
+}
 console.log("fallback decision ok");
 
 // ---- a board task on a used-up plan: it moves to the fallback model, or waits ----

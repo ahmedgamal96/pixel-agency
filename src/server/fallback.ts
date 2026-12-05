@@ -35,9 +35,17 @@ export function engineExhausted(engine: Engine, quota: Quota, now: number): bool
   return windowsOf(engine, quota).some((w) => full(w, now));
 }
 
+// When an exhausted engine is usable again (the latest reset of its full windows); undefined when it is not exhausted.
+function freeAt(engine: Engine, quota: Quota, now: number): number | undefined {
+  const resets = windowsOf(engine, quota).filter((w) => full(w, now)).map((w) => w.resetsAt);
+  return resets.length ? Math.max(...resets) : undefined;
+}
+
 export function decideFallback(i: { current: string; primary: string; fallback?: string; quota: Quota; now: number; switches: number }): FallbackDecision {
   const other = i.current === i.primary ? i.fallback : i.primary;
   if (i.switches < MAX_SWITCHES && other && !engineExhausted(engineOf(other), i.quota, i.now)) return { kind: "switch", model: other };
-  const resets = (["claude", "codex"] as const).flatMap((e) => windowsOf(e, i.quota)).filter((w) => full(w, i.now)).map((w) => w.resetsAt);
-  return { kind: "wait", until: resets.length ? Math.min(...resets) : i.now + UNKNOWN_RESET_WAIT_MS };
+  // an engine is usable again once all its full windows reset; wait for the first of the task's engines that gets there
+  const frees = [...new Set([i.current, other].filter((m): m is string => m !== undefined).map((m) => engineOf(m)))]
+    .map((e) => freeAt(e, i.quota, i.now)).filter((x): x is number => x !== undefined);
+  return { kind: "wait", until: frees.length ? Math.min(...frees) : i.now + UNKNOWN_RESET_WAIT_MS };
 }

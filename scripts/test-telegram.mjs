@@ -5,7 +5,7 @@ import path from "node:path";
 
 const dist = path.resolve(import.meta.dirname, "..", "dist", "telegram");
 const { morningReport, eveningReport, reviewCard, problemCard, ALREADY_CLOSED } = await import(path.join(dist, "format.js"));
-const { handleUpdate } = await import(path.join(dist, "bot.js"));
+const { handleUpdate, diffBoard, normHHMM } = await import(path.join(dist, "bot.js"));
 
 const now = new Date(2026, 11, 5, 9, 0).getTime(), H = 3600e3;
 const hhmm = (ms) => { const d = new Date(ms); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
@@ -116,4 +116,21 @@ const named = (list, name) => list.filter((c) => c[0] === name);
   const office = sh.split("\n").find((l) => l.startsWith("install_one office"));
   assert.ok(office && !office.includes("ENV_FILE"), "the office does not source ~/.pixel-agency.env");
 }
+// a reject from Telegram blocks the task: the watcher must not then send a ⚠️ card for it
+{
+  const tasks = [task(7, "omar", "review", "Post")];
+  const { deps } = fakes(tasks);
+  const prev = new Map([[7, "review"]]);
+  await handleUpdate(cb("rj:7"), deps);
+  tasks[0].status = "blocked";
+  assert.deepEqual(diffBoard(prev, { tasks }, employees, quota, deps.state), []);
+  assert.equal(deps.state.quiet.size, 0, "the quiet mark is used once");
+  // a task blocked by anything else still gets its card
+  const other = [task(8, "omar", "blocked", "Other")];
+  assert.equal(diffBoard(new Map([[8, "doing"]]), { tasks: other }, employees, quota, deps.state).length, 1);
+}
+// report times: "9:00" is 09:00
+assert.equal(normHHMM("9:00"), "09:00");
+assert.equal(normHHMM("21:05"), "21:05");
+assert.equal(normHHMM("bad", "21:00"), "21:00");
 console.log("telegram ok");

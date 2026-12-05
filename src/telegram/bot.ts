@@ -3,8 +3,9 @@ import path from "node:path";
 import os from "node:os";
 import { pathToFileURL } from "node:url";
 import type { Task } from "../server/board.js";
+import type { Quota } from "../server/quota.js";
 import { officeClient, telegramClient, type OfficeClient, type TelegramClient } from "./api.js";
-import { ALREADY_CLOSED, APPROVED, REJECTED, eveningReport, morningReport, parseCallback, problemCard, reviewCard } from "./format.js";
+import { type Button, ALREADY_CLOSED, APPROVED, REJECTED, eveningReport, morningReport, parseCallback, problemCard, reviewCard } from "./format.js";
 
 // The Telegram bot: Ahmed follows the office and approves work from his phone. A separate process that talks to the office
 // only through its local REST API. It answers one chat (TELEGRAM_CHAT_ID); everything else is ignored without a word.
@@ -14,7 +15,12 @@ export interface Deps {
   tg: TelegramClient;
   chatId: string;
   now(): Date;
-  state?: { awaitingNote?: number }; // after "send back": the next text is the note for this task
+  state?: BotState;
+}
+
+export interface BotState {
+  awaitingNote?: number; // after "send back": the next text is the note for this task
+  quiet?: Set<number>;   // tasks the bot itself just changed: the next board diff sends no card for them
 }
 
 // deliberately loose: Telegram's update objects
@@ -79,6 +85,7 @@ async function onButton(cq: any, deps: Deps, state: NonNullable<Deps["state"]>) 
     await deps.tg.answer(cq.id);
     if (msgId) await deps.tg.edit(msgId, `${APPROVED}: #${k.id} «${k.title}»`);
   } else if (p.act === "rj") {
+    (state.quiet ??= new Set()).add(k.id); // the watcher must not answer the reject with a "blocked" card
     await deps.office.updateTask(k.id, { status: "blocked", note: "اترفضت من تيليجرام" });
     await deps.tg.answer(cq.id);
     if (msgId) await deps.tg.edit(msgId, `${REJECTED}: #${k.id} «${k.title}»`);
@@ -87,6 +94,26 @@ async function onButton(cq: any, deps: Deps, state: NonNullable<Deps["state"]>) 
     await deps.tg.answer(cq.id);
     await deps.tg.send(`✏️ ابعت التعديل المطلوب على #${k.id} «${k.title}» في رسالة.`);
   }
+}
+
+// What the watcher sends for a board that changed since `prev`: an approval card for each task newly in review, a problem card
+// for each newly blocked one, nothing for a task the bot changed itself (its quiet mark is used up here).
+export function diffBoard(prev: Map<number, string>, board: { tasks: Task[] }, employees: Array<{ id: string; name: string }>, quota: Quota, state: BotState): Array<{ text: string; buttons?: Button[] }> {
+  const out: Array<{ text: string; buttons?: Button[] }> = [];
+  for (const k of board.tasks) {
+    if (prev.get(k.id) === k.status) continue;
+    if (state.quiet?.delete(k.id)) continue;
+    if (k.status === "review") { const c = reviewCard(k, employees.find((e) => e.id === k.owner)?.name ?? k.owner); out.push({ text: c.text, buttons: c.buttons }); }
+    else if (k.status === "blocked") out.push({ text: problemCard(k, quota) });
+  }
+  return out;
+}
+
+// "9:00" → "09:00"; anything that is not a time → `fallback`.
+export function normHHMM(v: string | undefined, fallback = "00:00"): string {
+  const m = /^\s*(\d{1,2}):(\d{2})\s*$/.exec(v ?? "");
+  if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) return fallback;
+  return `${m[1].padStart(2, "0")}:${m[2]}`;
 }
 
 // ---- the running bot ----
@@ -101,7 +128,7 @@ async function main() {
   const office = officeClient(base, process.env.PO_OFFICE || undefined);
   const tg = telegramClient(token, chatId);
   const deps: Deps = { office, tg, chatId, now: () => new Date(), state: {} };
-  const morning = process.env.REPORT_MORNING ?? "09:00", evening = process.env.REPORT_EVENING ?? "21:00";
+  const morning = normHHMM(process.env.REPORT_MORNING, "09:00"), evening = normHHMM(process.env.REPORT_EVENING, "21:00");
   // a report whose time already passed today is not sent on start-up (a restart must not repeat it)
   const start = new Date();
   const sent = { morning: hhmmOf(start) >= morning ? dayOf(start) : "", evening: hhmmOf(start) >= evening ? dayOf(start) : "" };
@@ -114,11 +141,7 @@ async function main() {
         const now = new Date(), [board, quota, employees] = await Promise.all([office.board(), office.quota(), office.employees()]);
         const prev = snapshot;
         snapshot = new Map(board.tasks.map((k: Task) => [k.id, k.status]));
-        if (prev) for (const k of board.tasks) {
-          if (prev.get(k.id) === k.status) continue;
-          if (k.status === "review") { const c = reviewCard(k, employees.find((e) => e.id === k.owner)?.name ?? k.owner); await tg.send(c.text, c.buttons); }
-          else if (k.status === "blocked") await tg.send(problemCard(k, quota));
-        }
+        if (prev) for (const c of diffBoard(prev, board, employees, quota, deps.state!)) await tg.send(c.text, c.buttons);
         if (hhmmOf(now) >= morning && sent.morning !== dayOf(now)) { sent.morning = dayOf(now); await tg.send(morningReport(board, quota, employees)); }
         if (hhmmOf(now) >= evening && sent.evening !== dayOf(now)) { sent.evening = dayOf(now); await tg.send(eveningReport(board, quota, employees, lastEvening)); lastEvening = now.getTime(); }
       } catch (err) { console.error("[bot] office check:", err instanceof Error ? err.message : err); }
