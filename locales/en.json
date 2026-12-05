@@ -367,6 +367,21 @@
       "liveYes": "after the last commit, so it runs it",
       "liveNo": "before the last commit, so it does not run it yet",
       "rule": "When asked about the state, trust this summary and the board, not what you knew at the start of the session. If you cannot verify something, do not guess: say you could not verify it."
+    },
+    "hr": {
+      "hrOnly": "Only the office's HR employee can use this tool.",
+      "statsDesc": "HR only. The team's numbers from the board over the last days: per person done, in review, blocked, open, tasks parked on a used-up plan, and when they were last active; plus open tasks nobody on the team owns.",
+      "daysDesc": "How many days back (default 7).",
+      "hireDesc": "HR only. Propose hiring a new employee. Ahmed decides; nothing changes until he approves.",
+      "changeDesc": "HR only. Propose a change to an employee: edit (new instructions in prompt) or retire. Ahmed decides; nothing changes until he approves.",
+      "listDesc": "HR only. Your proposals and what was decided.",
+      "promptDesc": "The employee's full instructions (system prompt).",
+      "reasonDesc": "Why, with the numbers behind it. Ahmed reads this to decide.",
+      "proposed": "Proposal #{id} is waiting for Ahmed's decision.",
+      "none": "No proposals yet.",
+      "alreadyDecided": "Proposal #{id} was already decided.",
+      "cap": "The team is at its cap of {max} employees.",
+      "targetGone": "{id} is not on the team any more."
     }
   },
   "rooms": {
@@ -4084,7 +4099,15 @@
         "hired": "{empName} joined the office",
         "fired": "{empName} left the office",
         "server_start": "Office opened (server started)",
-        "run_end": "{empName} finished a run on #{task} “{taskTitle}”: {status} · {dur} · {cost}"
+        "run_end": "{empName} finished a run on #{task} “{taskTitle}”: {status} · {dur} · {cost}",
+        "hr_decided": "HR proposal #{id} ({proposal}) for {empName}: {status}"
+      },
+      "hr": {
+        "approved": "approved",
+        "rejected": "rejected",
+        "hire": "hire",
+        "edit": "edit",
+        "retire": "retire"
       }
     },
     "away": {

@@ -81,5 +81,139 @@ const { teamStats, validateProposal } = await import(path.join(dist, "server", "
 }
 console.log("hr proposals ok");
 
+// ---- proposals in a running office: HR proposes through its office tools, Ahmed approves through the API ----
+// A real server in a scratch home; every employee is on a fake `codex` that writes the office-tools address it was given.
+{
+  const { spawn } = await import("node:child_process");
+  const ohome = fs.mkdtempSync(path.join(os.tmpdir(), "po-hro-"));
+  const bin = path.join(ohome, "bin");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "codex"), `#!/usr/bin/env node
+if (process.argv[2] === "debug") process.exit(0);
+const a = process.argv.slice(2), i = a.findIndex((x) => x.startsWith("mcp_servers.office.url="));
+if (i >= 0) require("fs").writeFileSync(require("path").join(process.cwd(), "mcp.url"), JSON.parse(a[i].slice("mcp_servers.office.url=".length)));
+process.stdin.resume(); process.stdin.on("end", () => {
+  for (const l of [{ type: "thread.started", thread_id: "th-1" }, { type: "item.completed", item: { type: "agent_message", text: "ok" } }, { type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }]) console.log(JSON.stringify(l));
+});
+`, { mode: 0o755 });
+  const emp = (id, extra = "") => {
+    const work = path.join(ohome, "work", id);
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(path.join(ohome, "employees", id), { recursive: true });
+    fs.writeFileSync(path.join(ohome, "employees", id, "agent.md"), `---\nname: ${id.toUpperCase()}\nrole: r-${id}\ncolor: #fff\nmodel: gpt-5\ncwd: ${work}\n${extra}---\nTest.\n`);
+    return work;
+  };
+  const hrWork = emp("hr", "hr: true\ndepartment: HR\n"), aWork = emp("a"), _bWork = emp("b");
+  fs.writeFileSync(path.join(ohome, "config.json"), JSON.stringify({ maxEmployees: 5 }));
+  const now = Date.now();
+  const k = (id, owner, status) => ({ id, title: `t${id}`, detail: "", owner, status, createdBy: "user", created: now, updated: now, notes: [] });
+  fs.mkdirSync(path.join(ohome, "data"), { recursive: true });
+  fs.writeFileSync(path.join(ohome, "data", "board.json"), JSON.stringify({ nextTask: 4, nextNote: 1, nextIdea: 1, tasks: [k(1, "hr", "todo"), k(2, "a", "todo"), k(3, "b", "doing")], notes: [], ideas: [] }));
+
+  const port = 4900 + Math.floor(Math.random() * 90);
+  const child = spawn(process.execPath, [path.resolve(import.meta.dirname, "..", "bin", "pixel-office.js"), "--global", "--no-open", "--port", String(port)], {
+    env: { ...process.env, PIXEL_OFFICE_HOME: ohome, PIXEL_OFFICE_SAMPLES: "0", CODEX_HOME: path.join(ohome, ".codex"), PATH: `${bin}${path.delimiter}${process.env.PATH}` },
+    stdio: ["ignore", "pipe", "pipe"] });
+  let log = "";
+  child.stdout.on("data", (x) => { log += x; }); child.stderr.on("data", (x) => { log += x; });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const api = `http://127.0.0.1:${port}/api`;
+  try {
+    let up = false;
+    for (let i = 0; i < 40 && !up; i++) { await sleep(300); try { up = (await fetch(`${api}/options`)).ok; } catch {} }
+    if (!up) throw new Error("server did not answer\n" + log);
+    const office = (await (await fetch(`${api}/options`)).json()).offices[0].id;
+    const O = `${api}/offices/${office}`;
+    const post = (p, body) => fetch(O + p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body ?? {}) });
+    const employees = async () => (await (await fetch(O + "/employees")).json());
+    // a turn for HR and for A, so each gets its office-tools address
+    for (const id of [1, 2]) assert.equal((await post(`/board/tasks/${id}/start`)).status, 200);
+    const urlOf = async (work) => { for (let i = 0; i < 50; i++) { if (fs.existsSync(path.join(work, "mcp.url"))) return fs.readFileSync(path.join(work, "mcp.url"), "utf8"); await sleep(100); } throw new Error("no office-tools address\n" + log); };
+    const hrUrl = await urlOf(hrWork), aUrl = await urlOf(aWork);
+    let rpc = 0;
+    const call = async (url, name, args) => {
+      const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: ++rpc, method: "tools/call", params: { name, arguments: args } }) });
+      const raw = await r.text();
+      const msg = raw.trim().startsWith("{") ? JSON.parse(raw) : JSON.parse(raw.split("\n").filter((l) => l.startsWith("data:")).pop().slice(5));
+      if (msg.error) throw new Error(JSON.stringify(msg.error));
+      return { isError: !!msg.result.isError, text: msg.result.content.map((c) => c.text).join("\n") };
+    };
+    const hire = { name: "Mona", role: "Writer", department: "Content", prompt: "You write posts.", reason: "too much writing" };
+    const refused = await call(aUrl, "propose_hire", hire);
+    assert.equal(refused.isError, true, "only HR proposes");
+    assert.match(refused.text, /HR/);
+    const made = await call(hrUrl, "propose_hire", hire);
+    assert.equal(made.isError, false, made.text);
+    let pending = await (await fetch(O + "/hr/proposals?status=pending")).json();
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].kind, "hire");
+    assert.equal(pending[0].by, "hr");
+    const stats = await call(hrUrl, "team_stats", {});
+    assert.equal(stats.isError, false, stats.text);
+    assert.ok(stats.text.includes("\"a\""), "stats name the team");
+    assert.match((await call(hrUrl, "list_proposals", {})).text, /Mona/);
+
+    // approve: the hire goes through the office's own hire code
+    const first = pending[0].id;
+    const ok1 = await post(`/hr/proposals/${first}/approve`);
+    assert.equal(ok1.status, 200, await ok1.clone().text());
+    const decided = await ok1.json();
+    assert.equal(decided.status, "approved");
+    let team = await employees();
+    const mona = team.find((e) => e.name === "Mona");
+    assert.ok(mona, "Mona was hired");
+    assert.equal(mona.department, "Content");
+    assert.equal(mona.hr, false);
+    const md = fs.readFileSync(path.join(ohome, "employees", mona.id, "agent.md"), "utf8");
+    assert.ok(!/permissionMode:\s*(bypassPermissions|dontAsk|acceptEdits|plan)/.test(md), "hired with the default permission mode");
+    const events = await (await fetch(O + "/activity?limit=50")).json();
+    const evs = Array.isArray(events) ? events : events.events;
+    assert.ok(evs.some((e) => e.kind === "hired" && e.emp === mona.id), "a hired event");
+    assert.ok(evs.some((e) => e.kind === "hr_decided"), "an hr_decided event");
+    // Review Focus 3: a second approve does nothing
+    const again = await post(`/hr/proposals/${first}/approve`);
+    assert.equal(again.status, 409);
+    assert.match((await again.json()).error, /already decided/i);
+    assert.equal((await employees()).length, team.length, "no second hire");
+
+    // Review Focus 1: the cap is checked again at approval (4 now, cap 5)
+    assert.equal((await call(hrUrl, "propose_hire", { ...hire, name: "Ziad", role: "Designer" })).isError, false);
+    const ziad = (await (await fetch(O + "/hr/proposals?status=pending")).json())[0];
+    assert.equal((await post("/employees", { name: "Extra", role: "helper" })).status, 200, "the boss hires one himself");
+    const capped = await post(`/hr/proposals/${ziad.id}/approve`);
+    assert.equal(capped.status, 409);
+    assert.match((await capped.json()).error, /5/);
+    team = await employees();
+    assert.equal(team.length, 5);
+    assert.ok(!team.some((e) => e.name === "Ziad"));
+    assert.equal((await (await fetch(O + "/hr/proposals?status=pending")).json()).length, 1, "still waiting");
+    // reject with a note
+    const rj = await post(`/hr/proposals/${ziad.id}/reject`, { note: "not now" });
+    assert.equal(rj.status, 200);
+    assert.equal((await rj.json()).status, "rejected");
+
+    // Review Focus 2: retiring someone with a task in progress blocks the task with the "owner left" note
+    assert.equal((await fetch(O + "/board/tasks/3", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ status: "doing" }) })).status, 200);
+    assert.equal((await call(hrUrl, "propose_change", { employee: "b", kind: "retire", reason: "idle" })).isError, false);
+    const ret = (await (await fetch(O + "/hr/proposals?status=pending")).json())[0];
+    assert.equal(ret.kind, "retire");
+    assert.equal((await post(`/hr/proposals/${ret.id}/approve`)).status, 200);
+    assert.ok(!(await employees()).some((e) => e.id === "b"), "b left");
+    const t3 = (await (await fetch(O + "/board")).json()).tasks.find((x) => x.id === 3);
+    assert.equal(t3.status, "blocked");
+    assert.match(t3.notes.at(-1).text, /left the office/);
+    // HR cannot propose against itself
+    assert.equal((await call(hrUrl, "propose_change", { employee: "hr", kind: "retire", reason: "x" })).isError, true);
+    await fetch(`${api}/shutdown`, { method: "POST" });
+    await sleep(1500);
+  } catch (e) {
+    child.kill();
+    console.error(log.slice(-3000));
+    throw e;
+  }
+  fs.rmSync(ohome, { recursive: true, force: true });
+}
+console.log("hr office ok");
+
 fs.rmSync(home, { recursive: true, force: true });
 console.log("hr ok");

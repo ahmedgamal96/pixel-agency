@@ -11,7 +11,7 @@ const activityUI = (() => {
   const FILTERS = {
     all: () => true,
     tasks: (k) => k.startsWith("task_") || k === "run_end",
-    people: (k) => k.startsWith("emp_") || ["ask", "question", "hired", "fired", "meeting_start", "meeting_end"].includes(k),
+    people: (k) => k.startsWith("emp_") || ["ask", "question", "hired", "fired", "hr_decided", "meeting_start", "meeting_end"].includes(k),
     pm: (k) => k === "pm_woken" || k.startsWith("discovery_") || k.startsWith("idea_") || k === "mode_change",
     cost: (k) => k.startsWith("cap_") || k === "run_end",
   };
@@ -65,6 +65,7 @@ const activityUI = (() => {
     if (ev.kind === "task_owner") { p.from = d.fromName || nameOf(d.from); p.to = d.toName || nameOf(d.to); }
     if (ev.kind === "task_started" && d.by) p.byName = nameOf(d.by);
     if (ev.kind === "mode_change") { p.from = t(`ui.board.modes.${d.from}`); p.to = t(`ui.board.modes.${d.to}`); }
+    if (ev.kind === "hr_decided") { p.status = tget(`ui.activity.hr.${d.status}`) ? t(`ui.activity.hr.${d.status}`) : d.status; p.proposal = tget(`ui.activity.hr.${d.proposal}`) ? t(`ui.activity.hr.${d.proposal}`) : d.proposal; }
     if (ev.kind === "run_end") { p.status = statusName(d.status); p.dur = fmtDur(d.durationMs); p.cost = usd(d.cost); }
     if (ev.kind === "cap_reached") { p.what = t(`ui.activity.capWhat.${d.what === "codex" ? "codex" : "daily"}`); p.limit = d.what === "codex" ? fmtTokens(d.limit) : usd(d.limit); }
     const key = `ui.activity.k.${ev.kind}`;
@@ -76,7 +77,7 @@ const activityUI = (() => {
   const dayLabel = (ts) => new Date(ts).toDateString() === new Date().toDateString() ? t("ui.chat.today") : new Date(ts).toLocaleDateString(LOCALE_TAG, { weekday: "short", day: "numeric", month: "long" });
 
   // one glyph and one tone per kind: done is green, things waiting on the boss yellow, trouble red
-  const ICONS = { task_created: "＋", task_status: "→", task_owner: "⇄", task_started: "▶", task_edited: "✎", idea_new: "💡", idea_promoted: "💡", idea_edited: "✎", pm_woken: "★", discovery_start: "🔭", discovery_end: "🔭", mode_change: "⚙", cap_reached: "⛔", cap_changed: "$", emp_error: "⚠", emp_sick: "🤒", emp_retry: "↻", ask: "🔐", question: "💬", meeting_start: "🗣", meeting_end: "🗣", hired: "👋", fired: "👋", server_start: "⏻", run_end: "■" };
+  const ICONS = { task_created: "＋", task_status: "→", task_owner: "⇄", task_started: "▶", task_edited: "✎", idea_new: "💡", idea_promoted: "💡", idea_edited: "✎", pm_woken: "★", discovery_start: "🔭", discovery_end: "🔭", mode_change: "⚙", cap_reached: "⛔", cap_changed: "$", emp_error: "⚠", emp_sick: "🤒", emp_retry: "↻", ask: "🔐", question: "💬", meeting_start: "🗣", meeting_end: "🗣", hired: "👋", fired: "👋", hr_decided: "🧑‍💼", server_start: "⏻", run_end: "■" };
   const tone = (ev) => {
     if (ev.kind === "emp_error" || ev.kind === "cap_reached" || ev.kind === "emp_sick") return "bad";
     if (ev.kind === "task_status") return ev.data?.to === "done" ? "good" : ev.data?.to === "blocked" ? "bad" : ev.data?.to === "review" ? "warn" : "";

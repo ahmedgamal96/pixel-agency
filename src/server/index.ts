@@ -15,6 +15,7 @@ import { initRuntime, t } from "./runtime.js";
 import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { teamStats, validateProposal, type Proposal } from "./hr.js";
 import { officeToolDefs } from "./office-tools.js";
 import { initSkills, skillCatalog, viewOfSkill, skillById, previewSkill, installSkill, uninstallSkill, installedIds } from "./skills.js";
 import { CATEGORIES, initIntegrations, listIntegrations, saveIntegration, checkIntegration, removeIntegration, entryOf, startOAuth, finishOAuth, addCustom, gateway, setOwnClient } from "./integrations.js";
@@ -224,7 +225,31 @@ const colleaguesOf = (o: OfficeRt) => ({
   countDiscovery: () => { const c = cycleOf(o); if (c.phase === "discovering") saveCycle(o, { ...c, tasks: c.tasks + 1 }); },
   mcpUrl: (self: Employee) => `http://127.0.0.1:${settings.port}/mcp/${mcpToken(self)}`,
   gatewayUrl: (self: Employee, id: string) => `http://127.0.0.1:${settings.port}/gw/${mcpToken(self)}/${id}`,
+  propose: (by: Employee, p: unknown) => propose(o, by, p),
+  proposals: (status?: Proposal["status"]) => loadHr(o).proposals.filter((x) => !status || x.status === status),
+  stats: (days: number) => teamStats(o.board.tasks, [...o.employees.values()].map((e) => ({ id: e.cfg.id, name: e.cfg.name, department: e.cfg.department, lastActivity: e.lastActivity })), Date.now(), days, isParkNote),
 });
+
+// ---- HR proposals (hr.ts): kept in hr.json per office; Ahmed decides, the office applies them with its own hire / edit / fire ----
+interface HrDoc { next: number; proposals: Proposal[] }
+const hrFile = (o: OfficeRt) => path.join(o.store.dir, "hr.json");
+const loadHr = (o: OfficeRt): HrDoc => readJsonSafe<HrDoc>(hrFile(o), () => ({ next: 1, proposals: [] }), { validate: (d) => !!d && typeof (d as HrDoc).next === "number" && Array.isArray((d as HrDoc).proposals), label: "hr" });
+const saveHr = (o: OfficeRt, doc: HrDoc) => writeJsonAtomicSync(hrFile(o), doc);
+// The park note is in the office's language: it is told by the text before its first placeholder.
+const isParkNote = (text: string) => { const head = t("server.fallback.waiting", { time: "\u0000" }).split("\u0000")[0].trim(); return !!head && text.includes(head); };
+function propose(o: OfficeRt, by: Employee, p: unknown): { ok: true; id: number } | { ok: false; error: string } {
+  if (!by.cfg.hr) return { ok: false, error: t("server.hr.hrOnly") };
+  const doc = loadHr(o);
+  const r = validateProposal({ ...(p as object), by: by.cfg.id }, {
+    employeeIds: [...o.employees.keys()], headcount: o.employees.size, max: settings.maxEmployees,
+    pending: doc.proposals.filter((x) => x.status === "pending"), hrId: by.cfg.id,
+  });
+  if (!r.ok) return r;
+  const prop: Proposal = { ...r.value, id: doc.next, status: "pending", created: Date.now() };
+  saveHr(o, { next: doc.next + 1, proposals: [...doc.proposals, prop] });
+  broadcast({ type: "board", office: o.def.id, board: boardPayload(o) }); // the UI and the bot see a new proposal with the board
+  return { ok: true, id: prop.id };
+}
 
 // Office tools for engines that run as a separate program (Codex): the same definitions Claude gets in-process, served over
 // MCP streamable HTTP. One unguessable address per employee and server run, so a process can only ever act as the employee it serves.
@@ -1326,6 +1351,93 @@ r.post("/employees/:id/reset", async (req: OReq, res) => {
 });
 
 // ---- HR: hire / update / fire / skills ----
+// HR proposals waiting for (or past) Ahmed's decision. Approving applies one through the office's own hire / edit / fire.
+r.get("/hr/proposals", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const status = String(req.query.status ?? "");
+  res.json(loadHr(o).proposals.filter((x) => !status || x.status === status));
+});
+for (const verdict of ["approve", "reject"] as const) r.post(`/hr/proposals/:id/${verdict}`, async (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const doc = loadHr(o);
+  const p = doc.proposals.find((x) => x.id === Number(req.params.id));
+  if (!p) return res.status(404).json({ error: t("server.notFound") });
+  if (p.status !== "pending") return res.status(409).json({ error: t("server.hr.alreadyDecided", { id: p.id }) });
+  const target = p.target ? o.employees.get(p.target) : undefined;
+  if (verdict === "approve") {
+    // checked again now: the team may have changed since HR proposed
+    if (p.kind === "hire" && o.employees.size >= settings.maxEmployees) return res.status(409).json({ error: t("server.hr.cap", { max: settings.maxEmployees }) });
+    if (p.kind !== "hire" && (!target || target.cfg.hr)) return res.status(409).json({ error: t("server.hr.targetGone", { id: p.target ?? "" }) });
+  }
+  // decided before anything is applied, so a second click finds it decided
+  p.status = verdict === "approve" ? "approved" : "rejected";
+  p.decided = Date.now();
+  if (verdict === "reject") p.result = clean(req.body?.note, 500) || undefined;
+  saveHr(o, doc);
+  if (verdict === "approve") {
+    if (p.kind === "hire" && p.hire) {
+      const h = p.hire; // HireSpec fields only: no integrations, no Chrome, never manager or HR
+      p.result = hireEmployee(o, { name: h.name, role: h.role, prompt: h.prompt, department: h.department, model: pickModel(h.model), fallbackModel: h.fallbackModel, permissionMode: h.permissionMode }, "user").cfg.id;
+    } else if (p.kind === "edit" && target) { await editEmployee(o, target, { prompt: p.prompt }, "user"); p.result = target.cfg.id; }
+    else if (p.kind === "retire" && target) p.result = (await fireEmployee(o, target, "user")).archived ?? target.cfg.id;
+    saveHr(o, { ...loadHr(o), proposals: loadHr(o).proposals.map((x) => (x.id === p.id ? p : x)) });
+  }
+  logEvent(o, { kind: "hr_decided", emp: p.target, empName: p.hire?.name ?? target?.cfg.name, by: "user", data: { id: p.id, proposal: p.kind, status: p.status } });
+  broadcast({ type: "board", office: o.def.id, board: boardPayload(o) });
+  res.json(p);
+});
+
+// Hire, edit and fire, shared by the boss's own routes and by approved HR proposals (`by` is who the activity log names).
+type HireInput = { name: string; role: string; prompt?: string; color?: string; look?: Record<string, unknown>; model?: string; fallbackModel?: string; department?: string; effort?: EmployeeConfig["effort"]; permissionMode?: EmployeeConfig["permissionMode"]; cwd?: string };
+function hireEmployee(o: OfficeRt, input: HireInput, by: string): Employee {
+  const { name, role } = input;
+  const color = input.color ?? "#56b6c2";
+  const dir = createEmployeeDir(o.def, {
+    name, role, color, prompt: input.prompt || t("server.defaultPrompt", { name, role }),
+    look: input.look ?? { skin: "#f1c9a5", hair: "#3b2a20", hairStyle: "short", top: color, bottom: "#2f3548", accessory: "none" },
+    model: input.model, fallbackModel: input.fallbackModel, department: input.department, effort: input.effort, permissionMode: input.permissionMode,
+    cwd: input.cwd,
+  });
+  const e = new Employee(loadEmployee(dir, o.employees.size, o.def), o.store);
+  e.setColleagues(colleaguesOf(o));
+  o.employees.set(e.cfg.id, e);
+  wire(e);
+  syncAgents(o);
+  logEvent(o, { kind: "hired", emp: e.cfg.id, by, data: {} });
+  if (o.layout.ensure([...o.employees.keys()])) broadcast({ type: "layout", office: o.def.id, layout: o.layout.doc }); // a new desk for the new hire
+  broadcast({ type: "roster", office: o.def.id, employees: roster(o) });
+  return e;
+}
+// Writes a changed config and puts it into effect (the end of every edit).
+async function saveEmployee(o: OfficeRt, e: Employee, cfg: EmployeeConfig) {
+  writeAgentFile(cfg);
+  await e.applyConfig(cfg);
+  syncAgents(o);
+  broadcast({ type: "roster", office: o.def.id, employees: roster(o) });
+}
+async function editEmployee(o: OfficeRt, e: Employee, patch: { prompt?: string }, _by: string): Promise<void> {
+  const cfg: EmployeeConfig = { ...e.cfg };
+  if (patch.prompt) cfg.systemPrompt = patch.prompt;
+  await saveEmployee(o, e, cfg);
+}
+async function fireEmployee(o: OfficeRt, e: Employee, by: string): Promise<{ archived: string | null }> {
+  await e.dispose();
+  settleRuns(o, e.cfg.id, true);
+  logEvent(o, { kind: "fired", emp: e.cfg.id, empName: e.cfg.name, by, data: {} });
+  o.store.setMeta(e.cfg.id, "unread", 0);
+  // their unfinished tasks stay on the board, flagged so somebody else gets them
+  for (const k of o.board.tasks.filter((x) => x.owner === e.cfg.id && x.status !== "done")) o.board.updateTask(k.id, { status: "blocked", note: t("server.board.ownerLeft", { name: e.cfg.name }) }, "system");
+  o.employees.delete(e.cfg.id);
+  o.store.setSession(e.cfg.id, undefined);
+  o.store.deleteHistory(e.cfg.id);
+  const archived = e.cfg.dir ? archiveEmployeeDir(e.cfg.dir) : null;
+  syncAgents(o);
+  broadcast({ type: "roster", office: o.def.id, employees: roster(o) });
+  return { archived };
+}
+
 r.post("/employees", (req: OReq, res) => {
   const o = officeOf(req);
   if (!o) return res.status(404).json({ error: t("server.notFound") });
@@ -1334,20 +1446,11 @@ r.post("/employees", (req: OReq, res) => {
   if (!name || !role) return res.status(400).json({ error: t("server.nameRoleRequired") });
   const look = typeof b.look === "object" && b.look ? b.look : undefined;
   const color = /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : "#56b6c2";
-  const dir = createEmployeeDir(o.def, {
-    name, role, color, prompt: prompt || t("server.defaultPrompt", { name, role }),
-    look: look ?? { skin: "#f1c9a5", hair: "#3b2a20", hairStyle: "short", top: color, bottom: "#2f3548", accessory: "none" },
+  const e = hireEmployee(o, {
+    name, role, color, prompt, look,
     model: pickModel(b.model), effort: pick(b.effort, EFFORTS), permissionMode: pick(b.permissionMode, PERMS),
     cwd: clean(b.cwd, 500) || undefined,
-  });
-  const e = new Employee(loadEmployee(dir, o.employees.size, o.def), o.store);
-  e.setColleagues(colleaguesOf(o));
-  o.employees.set(e.cfg.id, e);
-  wire(e);
-  syncAgents(o);
-  logEvent(o, { kind: "hired", emp: e.cfg.id, by: "user", data: {} });
-  if (o.layout.ensure([...o.employees.keys()])) broadcast({ type: "layout", office: o.def.id, layout: o.layout.doc }); // a new desk for the new hire
-  broadcast({ type: "roster", office: o.def.id, employees: roster(o) });
+  }, "user");
   res.json(publicInfo(e));
 });
 
@@ -1384,28 +1487,14 @@ r.put("/employees/:id", async (req: OReq, res) => {
   if (b.hr !== undefined) cfg.hr = !!b.hr || undefined;
   // one HR employee per office, the same way as the project manager
   if (cfg.hr && !e.cfg.hr) for (const other of o.employees.values()) if (other !== e && other.cfg.hr) { const oc = { ...other.cfg, hr: undefined }; writeAgentFile(oc); await other.applyConfig(oc); }
-  writeAgentFile(cfg);
-  await e.applyConfig(cfg);
-  syncAgents(o);
-  broadcast({ type: "roster", office: o.def.id, employees: roster(o) });
+  await saveEmployee(o, e, cfg);
   res.json(publicInfo(e));
 });
 
 r.delete("/employees/:id", async (req: OReq, res) => {
   const o = officeOf(req), e = empOf(req);
   if (!o || !e) return res.status(404).json({ error: t("server.notFound") });
-  await e.dispose();
-  settleRuns(o, e.cfg.id, true);
-  logEvent(o, { kind: "fired", emp: e.cfg.id, empName: e.cfg.name, by: "user", data: {} });
-  o.store.setMeta(e.cfg.id, "unread", 0);
-  // their unfinished tasks stay on the board, flagged so somebody else gets them
-  for (const k of o.board.tasks.filter((x) => x.owner === e.cfg.id && x.status !== "done")) o.board.updateTask(k.id, { status: "blocked", note: t("server.board.ownerLeft", { name: e.cfg.name }) }, "system");
-  o.employees.delete(e.cfg.id);
-  o.store.setSession(e.cfg.id, undefined);
-  o.store.deleteHistory(e.cfg.id);
-  const archived = e.cfg.dir ? archiveEmployeeDir(e.cfg.dir) : null;
-  syncAgents(o);
-  broadcast({ type: "roster", office: o.def.id, employees: roster(o) });
+  const { archived } = await fireEmployee(o, e, "user");
   res.json({ ok: true, archived });
 });
 

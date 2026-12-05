@@ -367,6 +367,21 @@
       "liveYes": "son committen sonra, yani onu çalıştırıyor",
       "liveNo": "son committen önce, yani henüz onu çalıştırmıyor",
       "rule": "Durum sorulduğunda bu özete ve panoya güven, oturum başındaki bilgiye değil. Doğrulayamıyorsan tahmin etme, doğrulayamadığını söyle."
+    },
+    "hr": {
+      "hrOnly": "Bu aracı yalnızca ofisin İK çalışanı kullanabilir.",
+      "statsDesc": "Yalnızca İK. Son günlerde panodan ekibin sayıları: kişi başına biten, incelemede, engellenen, açık işler, dolmuş bir plan yüzünden bekletilen işler ve en son ne zaman aktif olduğu; ayrıca ekipte kimsenin sahiplenmediği açık işler.",
+      "daysDesc": "Kaç gün geriye (varsayılan 7).",
+      "hireDesc": "Yalnızca İK. Yeni bir çalışan işe almayı öner. Kararı Ahmed verir; o onaylayana kadar hiçbir şey değişmez.",
+      "changeDesc": "Yalnızca İK. Bir çalışan için değişiklik öner: edit (prompt içinde yeni talimatlar) veya retire. Kararı Ahmed verir; o onaylayana kadar hiçbir şey değişmez.",
+      "listDesc": "Yalnızca İK. Önerilerin ve verilen kararlar.",
+      "promptDesc": "Çalışanın tüm talimatları (sistem istemi).",
+      "reasonDesc": "Neden, arkasındaki sayılarla. Ahmed karar vermek için bunu okur.",
+      "proposed": "#{id} numaralı öneri Ahmed'in kararını bekliyor.",
+      "none": "Henüz öneri yok.",
+      "alreadyDecided": "#{id} numaralı öneri zaten karara bağlandı.",
+      "cap": "Ekip {max} çalışan sınırında.",
+      "targetGone": "{id} artık ekipte değil."
     }
   },
   "rooms": {
@@ -4029,7 +4044,15 @@
         "hired": "{empName} ofise katıldı",
         "fired": "{empName} ofisten ayrıldı",
         "server_start": "Ofis açıldı (sunucu başladı)",
-        "run_end": "{empName}, #{task} “{taskTitle}” üzerinde bir çalışmayı bitirdi: {status} · {dur} · {cost}"
+        "run_end": "{empName}, #{task} “{taskTitle}” üzerinde bir çalışmayı bitirdi: {status} · {dur} · {cost}",
+        "hr_decided": "#{id} numaralı İK önerisi ({proposal}), {empName}: {status}"
+      },
+      "hr": {
+        "approved": "onaylandı",
+        "rejected": "reddedildi",
+        "hire": "işe alım",
+        "edit": "düzenleme",
+        "retire": "ayrılış"
       }
     },
     "away": {

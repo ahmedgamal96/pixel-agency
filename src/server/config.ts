@@ -33,6 +33,7 @@ export interface OfficeSettings {
   multiOffice: boolean;
   offices: OfficeDef[];
   awakeWindow?: { from: string; to: string }; // local HH:MM; the Mac stays awake inside it (macOS caffeinate). Default 23:00–11:00
+  maxEmployees: number; // the most people an office may have through HR proposals (the boss's own hires are not capped). Default 12
 }
 
 export const CONFIG_DIR = ".pixel-office";
@@ -155,6 +156,7 @@ export function loadSettings(R: Root): OfficeSettings {
     taskSessions: merged.taskSessions !== false,
     multiOffice,
     offices,
+    maxEmployees: ((n) => (Number.isInteger(n) && n > 0 ? n : 12))(Number(merged.maxEmployees)),
     awakeWindow: ((w) => (w && /^\d{1,2}:\d{2}$/.test(String(w.from)) && /^\d{1,2}:\d{2}$/.test(String(w.to)) ? { from: String(w.from), to: String(w.to) } : { from: "23:00", to: "11:00" }))(merged.awakeWindow as { from?: unknown; to?: unknown } | undefined),
   };
 }
