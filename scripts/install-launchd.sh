@@ -30,6 +30,8 @@ install_one() { # name, command
   echo "Installed $label (logs: $LOGS/$name.log)"
 }
 
+# an empty office starts with the founder, who proposes the rest of the team once Ahmed sends /goal
+"$NODE" "$REPO/scripts/seed-founder.mjs"
 # the office gets no env file: the bot token must not reach the office or the employees it starts
 install_one office "exec $NODE $REPO/bin/pixel-office.js --global --no-open"
 install_one bot "set -a; source $ENV_FILE; set +a; exec $NODE $REPO/dist/telegram/bot.js"

@@ -396,4 +396,36 @@ fs.rmSync(home, { recursive: true, force: true });
   finally { await off.stop(); }
 }
 console.log("org founder office ok");
+
+// ---- install: an office with no employees starts with the founder and its weekly review ----
+{
+  const { execFileSync } = await import("node:child_process");
+  const os = (await import("node:os")).default;
+  const seed = path.resolve(import.meta.dirname, "seed-founder.mjs");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "po-seed-"));
+  const run = () => execFileSync(process.execPath, [seed], { env: { ...process.env, PIXEL_OFFICE_HOME: home }, encoding: "utf8" });
+  run();
+  const md = fs.readFileSync(path.join(home, "employees", "founder", "agent.md"), "utf8");
+  assert.match(md, /founder: true/);
+  assert.match(md, /model: claude-opus-5-5/);
+  assert.match(md, /department: الإدارة/);
+  for (const tool of ["read_goal", "list_capabilities", "propose_team", "team_stats", "propose_manager"]) assert.ok(md.includes(tool), `the founder's instructions name ${tool}`);
+  const sch = JSON.parse(fs.readFileSync(path.join(home, "data", "schedules.json"), "utf8"));
+  assert.deepEqual(sch.map((x) => [x.owner, x.when, x.review, x.enabled]), [["founder", "weekly sun 10:00", false, true]]);
+  assert.equal(sch[0].title, "مراجعة أداء الفريق الأسبوعية");
+  // run again: nothing added twice; an office that already has employees is left alone
+  run();
+  assert.equal(JSON.parse(fs.readFileSync(path.join(home, "data", "schedules.json"), "utf8")).length, 1);
+  const busy = fs.mkdtempSync(path.join(os.tmpdir(), "po-seed-"));
+  fs.mkdirSync(path.join(busy, "employees", "sara"), { recursive: true });
+  fs.writeFileSync(path.join(busy, "employees", "sara", "agent.md"), "---\nname: Sara\n---\nhi\n");
+  execFileSync(process.execPath, [seed], { env: { ...process.env, PIXEL_OFFICE_HOME: busy } });
+  assert.ok(!fs.existsSync(path.join(busy, "employees", "founder")), "a team already there gets no founder");
+  assert.ok(!fs.existsSync(path.join(busy, "data", "schedules.json")));
+  assert.ok(!fs.existsSync(path.resolve(import.meta.dirname, "..", "templates", "agency", "hr")), "the HR template is gone");
+  const sh = fs.readFileSync(path.resolve(import.meta.dirname, "install-launchd.sh"), "utf8");
+  assert.ok(sh.indexOf("seed-founder.mjs") > 0 && sh.indexOf("seed-founder.mjs") < sh.indexOf("install_one office"), "seeded before the office starts");
+  fs.rmSync(home, { recursive: true, force: true }); fs.rmSync(busy, { recursive: true, force: true });
+}
+console.log("org seed ok");
 console.log("org ok");
