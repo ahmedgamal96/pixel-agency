@@ -159,3 +159,34 @@ curl -X PUT http://127.0.0.1:4747/api/offices/$O/schedules -H 'content-type: app
 ```
 
 الحد ده على اقتراحات الـ HR بس؛ إنت تقدر تعين بنفسك من الواجهة في أي وقت.
+
+## 10. النشر على فيسبوك وإنستجرام (تطبيق Meta)
+
+المكتب بينشر البوستات اللي إنت موافق عليها على فيسبوك وإنستجرام بنفسه، عن طريق Meta Graph API. محتاج تعمل الخطوات دي مرة واحدة:
+
+1. ادخل [developers.facebook.com](https://developers.facebook.com/apps) واعمل تطبيق جديد من نوع **Business**، واربطه بالـ Business Manager اللي فيه صفحة Double Business.
+2. ضيف للتطبيق المنتجات دي: **Instagram Graph API** و **Facebook Login for Business**.
+3. الصلاحيات المطلوبة: `pages_manage_posts`، `pages_read_engagement`، `instagram_basic`، `instagram_content_publish`، `business_management`.
+4. من Business Settings → Users → **System Users**: اعمل System User، وإديله صلاحية على الصفحة وعلى حساب إنستجرام، وبعدين **Generate New Token** للتطبيق ده بالصلاحيات اللي فوق، واختار إن التوكن ميخلصش (Never).
+5. هات الـ IDs:
+   - `pageId`: من صفحة الفيسبوك → About → Page transparency، أو من Graph API Explorer: `GET /me/accounts`.
+   - `igUserId`: `GET /<pageId>?fields=instagram_business_account` (حساب إنستجرام لازم يكون Business أو Creator ومربوط بالصفحة).
+6. اعمل الملف `~/.pixel-office/meta.json`:
+
+```json
+{ "pageId": "123…", "igUserId": "178…", "pageToken": "EAAG…", "graphVersion": "v26.0" }
+```
+
+7. اقفل الملف عليك إنت بس:
+
+```bash
+chmod 600 ~/.pixel-office/meta.json
+```
+
+8. اتأكد إن كله تمام (بيطبع اسم الصفحة واسم حساب إنستجرام، ومبيطبعش التوكن أبدًا):
+
+```bash
+npm run build && npm run meta:check
+```
+
+التوكن ده بيفضل في الملف ده بس: مفيش موظف بيشوفه، ولا بيظهر في اللوج ولا في تيليجرام ولا على اللوحة. لو Meta رجعت رسالة خطأ فيها التوكن، المكتب بيشيله منها قبل ما يعرضها.
