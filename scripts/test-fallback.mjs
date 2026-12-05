@@ -34,4 +34,78 @@ assert.deepEqual(decideFallback({ current: "claude-opus-5-5", primary: "claude-o
   { kind: "wait", until: now + 30*60e3 });
 // Review Focus 2: switch cap -> wait, never a third switch
 assert.equal(decideFallback({ current: "claude-opus-5-5", primary: "claude-opus-5-5", fallback: "gpt-5.5-codex", quota: q(100, now + 2*H, 0, now), now, switches: 2 }).kind, "wait");
+console.log("fallback decision ok");
+
+// ---- a board task on a used-up plan: it moves to the fallback model, or waits ----
+// fake `codex` / `gemini` programs on PATH in a scratch home (the helper of test-retry.mjs); nothing real is called
+const fsm = await import("node:fs"), osm = await import("node:os");
+const fs = fsm.default, os = osm.default;
+const home = fs.mkdtempSync(path.join(os.tmpdir(), "po-fallback-"));
+process.env.PIXEL_OFFICE_HOME = home;
+process.env.GEMINI_API_KEY = "test-key";
+const bin = path.join(home, "bin");
+fs.mkdirSync(bin);
+process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
+const LIMIT = "You've hit your usage limit. Try again in 3 hours.";
+const fake = (name, fail, ok) => fs.writeFileSync(path.join(bin, name), `#!/usr/bin/env node
+if (process.argv[2] === "debug") process.exit(0);
+const fs = require("fs"); const f = ${JSON.stringify(path.join(home, name + ".count"))};
+const n = (Number(fs.existsSync(f) ? fs.readFileSync(f, "utf8") : 0)) + 1; fs.writeFileSync(f, String(n));
+process.stdin.resume(); process.stdin.on("end", () => {
+  const lines = process.env[${JSON.stringify(name.toUpperCase() + "_FAILS")}] ? ${JSON.stringify(fail)} : ${JSON.stringify(ok)};
+  for (const l of lines) console.log(JSON.stringify(l));
+});
+`, { mode: 0o755 });
+fake("codex",
+  [{ type: "thread.started", thread_id: "th-1" }, { type: "turn.failed", error: { message: LIMIT } }],
+  [{ type: "thread.started", thread_id: "th-1" }, { type: "item.completed", item: { type: "agent_message", text: "ok" } }, { type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }]);
+fake("gemini",
+  [{ type: "init", session_id: "gs-1" }, { type: "result", status: "error", error: { message: LIMIT } }],
+  [{ type: "init", session_id: "gs-1" }, { type: "message", role: "assistant", content: "ok" }, { type: "result", status: "success", stats: { input_tokens: 1, output_tokens: 1 } }]);
+
+const { Employee } = await import(path.join(dist, "employee.js"));
+const { Store } = await import(path.join(dist, "store.js"));
+const { Board } = await import(path.join(dist, "board.js"));
+const { initRuntime } = await import(path.join(dist, "runtime.js"));
+const { Translator, loadLocale } = await import(path.join(dist, "i18n.js"));
+initRuntime({ offices: [], taskSessions: true }, new Translator(loadLocale("en").data));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const calls = (name) => { const f = path.join(home, name + ".count"); return fs.existsSync(f) ? Number(fs.readFileSync(f, "utf8")) : 0; };
+
+async function runTask(env, until, settleMs) {
+  for (const n of ["codex", "gemini"]) { fs.rmSync(path.join(home, n + ".count"), { force: true }); delete process.env[n.toUpperCase() + "_FAILS"]; }
+  Object.assign(process.env, env);
+  const dir = fs.mkdtempSync(path.join(home, "office-"));
+  const store = new Store(dir), board = new Board(dir);
+  const e = new Employee({ id: "e1", officeId: "o1", name: "Test", role: "dev", color: "#fff", look: {}, systemPrompt: "-", cwd: dir, model: "gpt-5", fallbackModel: "gemini-2.5-flash" }, store);
+  e.setColleagues({ list: () => [e], board: () => board, launch: () => "started", discoveryBlock: () => undefined, autoMoveBlock: () => undefined, countDiscovery() {}, capBlock: () => undefined, mcpUrl: () => "http://127.0.0.1:1/mcp" });
+  const k = board.addTask("e1", "t", "d", "user");
+  e.startTask(k.id);
+  for (let i = 0; i < 50 && !until(board.tasks[0], e); i++) await sleep(100);
+  await sleep(settleMs);
+  const out = { task: board.tasks[0], history: e.history, codex: calls("codex"), gemini: calls("gemini") };
+  await e.dispose();
+  return out;
+}
+
+// Codex out, Gemini answers: the task moves to the fallback model once and goes on there
+{
+  const r = await runTask({ CODEX_FAILS: "1" }, (_, e) => e.history.some((m) => m.role === "assistant" && m.text === "ok"), 200);
+  assert.notEqual(r.task.status, "blocked");
+  assert.equal(r.task.model, "gemini-2.5-flash");
+  assert.equal(r.task.switches, 1);
+  assert.equal(r.codex, 1);
+  assert.equal(r.gemini, 1);
+  assert.equal(r.history.filter((m) => m.role === "system" && /gemini-2\.5-flash/.test(m.text)).length, 1, "one system line about the switch");
+}
+// both out: at most MAX_SWITCHES switches, then the task is parked until a reset, with no further engine call
+{
+  const r = await runTask({ CODEX_FAILS: "1", GEMINI_FAILS: "1" }, (k) => k.status === "blocked", 2000);
+  assert.equal(r.task.status, "blocked");
+  assert.equal(typeof r.task.limitWaitUntil, "number");
+  assert.ok(r.task.limitWaitUntil > Date.now());
+  assert.match(r.task.notes.at(-1).text, /\d{2}:\d{2}/);
+  assert.equal(r.codex + r.gemini, 3, "the first try and two switches, never a third switch");
+}
+fs.rmSync(home, { recursive: true, force: true });
 console.log("fallback ok");

@@ -20,6 +20,9 @@ export interface Task {
   autoStart?: string; // a start was approved (by this employee id or "user") while prerequisites were open: it begins by itself once they are done
   session?: string;   // the Claude session this task runs in, so a task sent back from review continues where it stopped
   kind?: "discovery"; // research only: looks, compares, proposes ideas; changes nothing in the project
+  model?: string;          // the model the task runs on now, when a plan usage limit moved it off the owner's own (fallback.ts)
+  switches?: number;       // how often a usage limit moved it to the other model
+  limitWaitUntil?: number; // parked on a usage limit: the office tick starts it again at this time
 }
 
 export interface Note {
@@ -236,9 +239,12 @@ export class Board extends EventEmitter {
   }
 
   // Bookkeeping that is not a change of the task itself: no "updated" stamp.
-  markTask(id: number, patch: { autoStart?: string | null; session?: string | null }) {
+  markTask(id: number, patch: { autoStart?: string | null; session?: string | null; limitWaitUntil?: number | null; switches?: number; model?: string | null }) {
     const task = this.data.tasks.find((x) => x.id === id);
     if (!task) return;
+    if (patch.limitWaitUntil !== undefined) { if (patch.limitWaitUntil !== null) task.limitWaitUntil = patch.limitWaitUntil; else delete task.limitWaitUntil; }
+    if (patch.switches !== undefined) task.switches = patch.switches;
+    if (patch.model !== undefined) { if (patch.model) task.model = patch.model; else delete task.model; }
     if (patch.autoStart !== undefined) { if (patch.autoStart) task.autoStart = patch.autoStart; else delete task.autoStart; }
     if (patch.session !== undefined) { if (patch.session) task.session = patch.session; else delete task.session; }
     this.save();
@@ -257,6 +263,7 @@ export class Board extends EventEmitter {
     if (patch.after) { const deps = [...new Set(patch.after)].filter((d) => d !== id && this.data.tasks.some((x) => x.id === d)); if (deps.length) task.after = deps; else delete task.after; }
     const edited = before !== JSON.stringify([task.title, task.detail, !!task.review, task.after ?? []]);
     if (task.status !== "todo") delete task.autoStart;
+    if (task.status === "done") { delete task.model; delete task.switches; delete task.limitWaitUntil; } // the next run starts on the primary
     if (patch.note?.trim()) task.notes.push({ ts: Date.now(), by, text: patch.note.trim().slice(0, 2000) });
     task.updated = Date.now();
     this.save();

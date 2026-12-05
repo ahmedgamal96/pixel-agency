@@ -33,6 +33,10 @@
     "sessionError": "Session error.",
     "error": "Error: {message}",
     "turnError": "Turn ended with an error: {detail}",
+    "fallback": {
+      "switched": "The plan of {from} is used up ({detail}). The task goes on with {to}.",
+      "waiting": "Both plans are used up. The task starts again by itself at {time}."
+    },
     "retry": {
       "scheduled": "Temporary provider error ({detail}). Trying again in {sec} s (retry {attempt}/{max}).",
       "now": "Trying again (retry {attempt}/{max}).",

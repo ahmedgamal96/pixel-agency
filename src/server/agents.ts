@@ -118,6 +118,7 @@ export function loadEmployee(dir: string, index: number, office: OfficeDef): Emp
     pluginDir: dir,
     look: parseJsonMaybe<Record<string, unknown>>(meta.look) ?? defaultLook(id, color),
     model: meta.model,
+    fallbackModel: meta.fallbackModel,
     allowedTools: tools,
     permissionMode: meta.permissionMode as EmployeeConfig["permissionMode"],
     refreshHours: meta.refreshHours !== undefined ? Number(meta.refreshHours) : settings.refreshHours,
@@ -163,6 +164,7 @@ export function writeAgentFile(cfg: EmployeeConfig) {
   const lines = ["---", `name: ${cfg.name}`, `role: ${cfg.role}`, `color: ${cfg.color}`];
   if (cfg.hired) lines.push(`hired: ${cfg.hired}`);
   if (cfg.model) lines.push(`model: ${cfg.model}`);
+  if (cfg.fallbackModel) lines.push(`fallbackModel: ${cfg.fallbackModel}`);
   if (cfg.effort) lines.push(`effort: ${cfg.effort}`);
   if (cfg.permissionMode && cfg.permissionMode !== "default") lines.push(`permissionMode: ${cfg.permissionMode}`);
   if (cfg.manager) lines.push(`manager: true`);
@@ -179,7 +181,7 @@ export function writeAgentFile(cfg: EmployeeConfig) {
 }
 
 // Creates <employeesDir>/<id>/ with agent.md, memory and skills/ for a newly hired employee.
-export function createEmployeeDir(office: OfficeDef, input: { name: string; role: string; prompt: string; color: string; look: Record<string, unknown>; model?: string; effort?: EmployeeConfig["effort"]; permissionMode?: EmployeeConfig["permissionMode"]; cwd?: string }): string {
+export function createEmployeeDir(office: OfficeDef, input: { name: string; role: string; prompt: string; color: string; look: Record<string, unknown>; model?: string; fallbackModel?: string; effort?: EmployeeConfig["effort"]; permissionMode?: EmployeeConfig["permissionMode"]; cwd?: string }): string {
   const { memoryFile, refreshHours } = getSettings();
   const { employeesDir } = office;
   const cwd = input.cwd ? expandHome(input.cwd) : office.cwd;
@@ -191,7 +193,7 @@ export function createEmployeeDir(office: OfficeDef, input: { name: string; role
   const cfg: EmployeeConfig = {
     id, name: input.name, role: input.role, color: input.color, look: input.look,
     systemPrompt: input.prompt, cwd, dir, agentFile: path.join(dir, "agent.md"), officeId: office.id,
-    model: input.model, effort: input.effort, permissionMode: input.permissionMode,
+    model: input.model, fallbackModel: input.fallbackModel, effort: input.effort, permissionMode: input.permissionMode,
     hired: new Date().toISOString().slice(0, 10), refreshHours,
   };
   writeAgentFile(cfg);

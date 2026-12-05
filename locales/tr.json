@@ -33,6 +33,10 @@
     "sessionError": "Oturum hatası.",
     "error": "Hata: {message}",
     "turnError": "Tur hatayla bitti: {detail}",
+    "fallback": {
+      "switched": "{from} planının kullanım hakkı bitti ({detail}). Görev {to} ile devam ediyor.",
+      "waiting": "İki planın da kullanım hakkı bitti. Görev {time} saatinde kendiliğinden yeniden başlayacak."
+    },
     "retry": {
       "scheduled": "Geçici sağlayıcı hatası ({detail}). {sec} sn sonra yeniden denenecek (deneme {attempt}/{max}).",
       "now": "Yeniden deneniyor (deneme {attempt}/{max}).",
