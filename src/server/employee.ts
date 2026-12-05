@@ -54,7 +54,9 @@ export interface EmployeeConfig {
   effort?: "low" | "medium" | "high" | "xhigh" | "max";
   hired?: string;
   department?: string; // the agency department (الإدارة, HR, المحتوى, الردود, الإعلانات, السيلز…); free text
-  hr?: boolean;        // the HR employee: may propose hires, instruction changes and retirements (one per office)
+  founder?: boolean;   // the founder: designs the team and proposes hires, changes and retirements (one per office)
+  founderFromHr?: boolean; // read from an old `hr: true` file (not written: the file is written back as `founder: true`)
+  capabilities?: string[]; // ids from the capability catalogue (capabilities.ts) the employee was given
   manager?: boolean; // project manager: sees everybody's activity and assigns tasks
   worktree?: boolean; // works in a private git worktree (branch po/<id>) so parallel code changes cannot collide
   baseCwd?: string;   // the configured working folder; `cwd` is the worktree inside it when `worktree` is on

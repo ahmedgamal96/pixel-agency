@@ -62,9 +62,9 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
   const proposed = (r: { ok: true; id: number } | { ok: false; error: string }) => (r.ok ? text(t("server.hr.proposed", { id: r.id })) : text(r.error, true));
   const proposalLine = (p: Proposal) => `#${p.id} [${p.status}] ${p.kind} — ${p.hire ? `${p.hire.name} (${p.hire.role}, ${p.hire.department})` : nameOf(p.target ?? "")} — ${p.reason.replace(/\s+/g, " ").slice(0, 200)}${p.result ? ` → ${p.result}` : ""}`;
   return [
-      // ---- HR: only the office's HR employee (cfg.hr) may use these ----
+      // ---- HR: only the office's HR employee (cfg.founder) may use these ----
       tool("team_stats", t("server.hr.statsDesc"), { days: z.number().optional().describe(t("server.hr.daysDesc")) }, async ({ days }) => {
-        if (!self.cfg.hr) return notHr();
+        if (!self.cfg.founder) return notHr();
         const st = colleagues.stats(Math.min(90, Math.max(1, Math.round(days ?? 7))));
         return text(JSON.stringify({ ...st, members: st.members.map((m) => ({ ...m, lastActive: m.lastActive ? new Date(m.lastActive).toISOString().slice(0, 16) : null })) }, null, 1));
       }),
@@ -75,7 +75,7 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
         model: z.string().optional(), fallback_model: z.string().optional(),
         permission_mode: z.enum(["default", "plan", "acceptEdits"]).optional(),
       }, async ({ name, role, department, prompt, reason, model, fallback_model, permission_mode }) => {
-        if (!self.cfg.hr) return notHr();
+        if (!self.cfg.founder) return notHr();
         return proposed(colleagues.propose(self, { kind: "hire", reason, hire: { name, role, department, prompt, model, fallbackModel: fallback_model, permissionMode: permission_mode } }));
       }),
       tool("propose_change", t("server.hr.changeDesc"), {
@@ -83,13 +83,13 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
         reason: z.string().describe(t("server.hr.reasonDesc")),
         prompt: z.string().optional().describe(t("server.hr.promptDesc")),
       }, async ({ employee, kind, reason, prompt }) => {
-        if (!self.cfg.hr) return notHr();
+        if (!self.cfg.founder) return notHr();
         const key = slug(employee);
         const target = colleagues.list().find((e) => e.cfg.id === key || slug(e.cfg.name) === key);
         return proposed(colleagues.propose(self, { kind, reason, target: target?.cfg.id ?? employee, prompt }));
       }),
       tool("list_proposals", t("server.hr.listDesc"), { status: z.enum(["pending", "approved", "rejected"]).optional() }, async ({ status }) => {
-        if (!self.cfg.hr) return notHr();
+        if (!self.cfg.founder) return notHr();
         const list = colleagues.proposals(status);
         return text(list.length ? list.slice(-50).map(proposalLine).join("\n") : t("server.hr.none"));
       }),

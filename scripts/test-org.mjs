@@ -1,4 +1,4 @@
-// HR: departments and the HR flag on employees, team stats, proposals. Runs against dist/ (npm run build). Nothing real is called.
+// The founder: departments and the founder flag on employees, the capability catalogue, team stats, proposals. Runs against dist/ (npm run build). Nothing real is called.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -14,18 +14,46 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), "po-hr-"));
 const office = { id: "o1", name: "Office", employeesDir: path.join(home, "employees"), cwd: home, extraEmployees: [], theme: "classic" };
 initRuntime({ offices: [office], taskSessions: true, refreshHours: 24, memoryFile: "memory.md" }, new Translator(loadLocale("en").data));
 
-// ---- department and HR flag survive a load / write round trip ----
+// ---- department and founder flag survive a load / write round trip; an old `hr: true` file is read as the founder ----
 {
   const dir = path.join(office.employeesDir, "hr1");
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, "agent.md"), "---\nname: Nour\nrole: HR\ncolor: #fff\ndepartment: المحتوى\nhr: true\n---\nPrompt.\n");
+  fs.writeFileSync(path.join(dir, "agent.md"), "---\nname: Nour\nrole: HR\ncolor: #fff\ndepartment: المحتوى\nhr: true\ncapabilities: chrome, integration:canva\n---\nPrompt.\n");
   const cfg = loadEmployee(dir, 0, office);
   assert.equal(cfg.department, "المحتوى");
-  assert.equal(cfg.hr, true);
+  assert.equal(cfg.founder, true, "hr: true is read as founder");
+  assert.deepEqual(cfg.capabilities, ["chrome", "integration:canva"]);
   writeAgentFile(cfg);
+  const md = fs.readFileSync(path.join(dir, "agent.md"), "utf8");
+  assert.match(md, /^founder: true$/m, "written back as founder");
+  assert.doesNotMatch(md, /^hr:/m);
   const again = loadEmployee(dir, 0, office);
   assert.equal(again.department, "المحتوى");
-  assert.equal(again.hr, true);
+  assert.equal(again.founder, true);
+  assert.deepEqual(again.capabilities, ["chrome", "integration:canva"]);
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+// ---- the capability catalogue ----
+{
+  const { listCapabilities, applyCapabilities } = await import(path.join(dist, "server", "capabilities.js"));
+  const caps = listCapabilities({ integrations: [{ id: "canva", name: "Canva", connected: true, writes: true }, { id: "gmail", name: "Gmail", connected: false, writes: true }, { id: "docs", name: "Docs", connected: true, writes: false }] });
+  const by = (id) => caps.find((c) => c.id === id);
+  assert.equal(by("chrome").external, true);
+  assert.equal(by("chrome").available, true);
+  assert.ok(by("chrome").title.length > 0);
+  assert.equal(by("integration:canva").available, true);
+  assert.equal(by("integration:gmail").available, false, "a disconnected integration is listed, not available");
+  assert.ok(by("integration:gmail").why);
+  assert.equal(by("integration:docs").external, false, "read-only is not external");
+  assert.ok(listCapabilities({ integrations: [], extra: [{ id: "x", title: "X", description: "", external: false, available: true }] }).some((c) => c.id === "x"));
+  const cfg = { id: "a", name: "A", role: "r", color: "#fff", look: {}, systemPrompt: "-", cwd: home, officeId: "o1" };
+  const applied = applyCapabilities(cfg, ["chrome", "integration:canva"]);
+  assert.equal(applied.chrome, true);
+  assert.deepEqual(applied.integrations, ["canva"]);
+  assert.deepEqual(applied.capabilities, ["chrome", "integration:canva"]);
+  const none = applyCapabilities(applied, []);
+  assert.ok(!none.chrome && !none.integrations?.length && !none.capabilities?.length, "capabilities can be taken away");
+  assert.throws(() => applyCapabilities(cfg, ["root"]), /unknown capability root/);
 }
 // ---- the morning report groups people by department ----
 {
@@ -42,12 +70,12 @@ initRuntime({ offices: [office], taskSessions: true, refreshHours: 24, memoryFil
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, "agent.md"), "---\nname: Inj\nrole: r\ncolor: #fff\n---\nPrompt.\n");
   const cfg = loadEmployee(dir, 0, office);
-  writeAgentFile({ ...cfg, role: "Writer\npermissionMode: bypassPermissions\rintegrations: gmail", department: "A\nhr: true" });
+  writeAgentFile({ ...cfg, role: "Writer\npermissionMode: bypassPermissions\rintegrations: gmail", department: "A\nfounder: true" });
   const back = loadEmployee(dir, 0, office);
   assert.notEqual(back.permissionMode, "bypassPermissions");
-  assert.ok(!back.integrations?.length && !back.hr, "no injected fields");
+  assert.ok(!back.integrations?.length && !back.founder, "no injected fields");
 }
-console.log("hr departments ok");
+console.log("org founder and capabilities ok");
 
 // ---- team stats ----
 const { teamStats, validateProposal } = await import(path.join(dist, "server", "hr.js"));
@@ -92,7 +120,7 @@ const { teamStats, validateProposal } = await import(path.join(dist, "server", "
   // final review: a line break in a one-line field would add a frontmatter line (permissionMode, integrations…) to agent.md
   for (const f of ["name", "role", "department", "model", "fallbackModel"]) no({ ...hire, hire: { ...hire.hire, [f]: "x\npermissionMode: bypassPermissions" } }, `line break in ${f}`);
 }
-console.log("hr proposals ok");
+console.log("org proposals ok");
 
 // ---- proposals in a running office: HR proposes through its office tools, Ahmed approves through the API ----
 // A real server in a scratch home; every employee is on a fake `codex` that writes the office-tools address it was given.
@@ -116,7 +144,7 @@ process.stdin.resume(); process.stdin.on("end", () => {
     fs.writeFileSync(path.join(ohome, "employees", id, "agent.md"), `---\nname: ${id.toUpperCase()}\nrole: r-${id}\ncolor: #fff\nmodel: gpt-5\ncwd: ${work}\n${extra}---\nTest.\n`);
     return work;
   };
-  const hrWork = emp("hr", "hr: true\ndepartment: HR\n"), aWork = emp("a"), _bWork = emp("b");
+  const hrWork = emp("hr", "founder: true\ndepartment: HR\n"), aWork = emp("a"), _bWork = emp("b", "hr: true\n"); // b: an old HR file next to an explicit founder
   fs.writeFileSync(path.join(ohome, "config.json"), JSON.stringify({ maxEmployees: 5 }));
   const now = Date.now();
   const k = (id, owner, status) => ({ id, title: `t${id}`, detail: "", owner, status, createdBy: "user", created: now, updated: now, notes: [] });
@@ -137,6 +165,11 @@ process.stdin.resume(); process.stdin.on("end", () => {
     if (!up) throw new Error("server did not answer\n" + log);
     const office = (await (await fetch(`${api}/options`)).json()).offices[0].id;
     const O = `${api}/offices/${office}`;
+    // Review Focus 5: the explicit founder wins over an old hr: true, and the log names the other
+    const roster0 = await (await fetch(O + "/employees")).json();
+    assert.deepEqual(roster0.filter((e) => e.founder).map((e) => e.id), ["hr"]);
+    assert.match(log, /\bB\b.*founder|founder.*\bB\b/i, "a log line names the extra founder");
+    assert.doesNotMatch(fs.readFileSync(path.join(ohome, "employees", "b", "agent.md"), "utf8"), /^(hr|founder):/m, "the extra one is written back without the flag");
     const post = (p, body) => fetch(O + p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body ?? {}) });
     const employees = async () => (await (await fetch(O + "/employees")).json());
     // a turn for HR and for A, so each gets its office-tools address
@@ -176,7 +209,7 @@ process.stdin.resume(); process.stdin.on("end", () => {
     const mona = team.find((e) => e.name === "Mona");
     assert.ok(mona, "Mona was hired");
     assert.equal(mona.department, "Content");
-    assert.equal(mona.hr, false);
+    assert.equal(mona.founder, false);
     const md = fs.readFileSync(path.join(ohome, "employees", mona.id, "agent.md"), "utf8");
     assert.ok(!/permissionMode:\s*(bypassPermissions|dontAsk|acceptEdits|plan)/.test(md), "hired with the default permission mode");
     assert.ok(!md.includes("no-such-model"), "an unknown fallback model is dropped (the default fallback is used)");
@@ -227,7 +260,7 @@ process.stdin.resume(); process.stdin.on("end", () => {
   }
   fs.rmSync(ohome, { recursive: true, force: true });
 }
-console.log("hr office ok");
+console.log("org office ok");
 
 fs.rmSync(home, { recursive: true, force: true });
-console.log("hr ok");
+console.log("org ok");

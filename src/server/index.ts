@@ -238,7 +238,7 @@ const saveHr = (o: OfficeRt, doc: HrDoc) => writeJsonAtomicSync(hrFile(o), doc);
 // The park note is in the office's language: it is told by the text before its first placeholder.
 const isParkNote = (text: string) => { const head = t("server.fallback.waiting", { time: "\u0000" }).split("\u0000")[0].trim(); return !!head && text.includes(head); };
 function propose(o: OfficeRt, by: Employee, p: unknown): { ok: true; id: number } | { ok: false; error: string } {
-  if (!by.cfg.hr) return { ok: false, error: t("server.hr.hrOnly") };
+  if (!by.cfg.founder) return { ok: false, error: t("server.hr.hrOnly") };
   const doc = loadHr(o);
   const r = validateProposal({ ...(p as object), by: by.cfg.id }, {
     employeeIds: [...o.employees.keys()], headcount: o.employees.size, max: settings.maxEmployees,
@@ -514,13 +514,20 @@ function openOffice(def: OfficeDef): OfficeRt {
   if (!def.name) def.name = t("ui.offices.default");
   const store = storeFor(def);
   const employees = new Map<string, Employee>();
-  let manager: string | undefined, hr: string | undefined;
-  for (const cfg of loadEmployees(def)) {
+  let manager: string | undefined;
+  const cfgs = loadEmployees(def);
+  // one founder per office: an explicit `founder: true` wins over an old `hr: true`; the others lose the flag (and say so)
+  const founders = cfgs.filter((c) => c.founder);
+  const keeper = founders.find((c) => !c.founderFromHr) ?? founders[0];
+  for (const f of founders) {
+    if (f !== keeper) { console.warn(`[office] ${f.name} (${f.id}) was also marked as the founder; ${keeper.name} stays the founder`); f.founder = undefined; }
+    if (f !== keeper || f.founderFromHr) { f.founderFromHr = undefined; writeAgentFile(f); } // hr: true is written back as founder: true
+  }
+  for (const cfg of cfgs) {
     if (employees.has(cfg.id)) throw new Error(t("server.duplicateId", { id: cfg.id }));
     // one project manager per office, also when agent.md files were edited by hand: the first one keeps the role
     if (cfg.manager && manager) { console.warn(t("server.board.extraManager", { name: cfg.name, manager })); cfg.manager = false; writeAgentFile(cfg); }
     else if (cfg.manager) manager = cfg.name;
-    if (cfg.hr && hr) { cfg.hr = undefined; writeAgentFile(cfg); } else if (cfg.hr) hr = cfg.name; // one HR employee per office
     employees.set(cfg.id, new Employee(cfg, store));
   }
   const board = new Board(store.dir);
@@ -582,7 +589,7 @@ app.use(express.static(path.join(PKG_ROOT, "web")));
 
 function publicInfo(e: Employee) {
   const { id, name, role, color, look, officeId } = e.cfg;
-  return { id, office: officeId, name, role, color, look, engine: e.engine, status: e.status, cost: e.cost, context: e.context, task: e.currentTask ?? null, model: e.model ?? e.cfg.model ?? null, sickUntil: e.sickUntil || undefined, manager: !!e.cfg.manager, hr: !!e.cfg.hr, department: e.cfg.department ?? null, queued: e.queue.length, compacting: e.isCompacting,
+  return { id, office: officeId, name, role, color, look, engine: e.engine, status: e.status, cost: e.cost, context: e.context, task: e.currentTask ?? null, model: e.model ?? e.cfg.model ?? null, sickUntil: e.sickUntil || undefined, manager: !!e.cfg.manager, founder: !!e.cfg.founder, department: e.cfg.department ?? null, queued: e.queue.length, compacting: e.isCompacting,
     pendingAsks: e.pendingAsks, unread: unreadOf(e) };
 }
 // Answers of an employee the boss has not seen yet; kept in the office state so a reload does not forget them.
@@ -1369,7 +1376,7 @@ for (const verdict of ["approve", "reject"] as const) r.post(`/hr/proposals/:id/
   if (verdict === "approve") {
     // checked again now: the team may have changed since HR proposed
     if (p.kind === "hire" && o.employees.size >= settings.maxEmployees) return res.status(409).json({ error: t("server.hr.cap", { max: settings.maxEmployees }) });
-    if (p.kind !== "hire" && (!target || target.cfg.hr)) return res.status(409).json({ error: t("server.hr.targetGone", { id: p.target ?? "" }) });
+    if (p.kind !== "hire" && (!target || target.cfg.founder)) return res.status(409).json({ error: t("server.hr.targetGone", { id: p.target ?? "" }) });
   }
   // decided before anything is applied, so a second click finds it decided
   p.status = verdict === "approve" ? "approved" : "rejected";
@@ -1484,9 +1491,9 @@ r.put("/employees/:id", async (req: OReq, res) => {
   // one project manager per office: appointing a new one relieves the previous
   if (cfg.manager && !e.cfg.manager) for (const other of o.employees.values()) if (other !== e && other.cfg.manager) { const oc = { ...other.cfg, manager: false }; writeAgentFile(oc); await other.applyConfig(oc); }
   if (b.department !== undefined) cfg.department = clean(b.department, 40) || undefined;
-  if (b.hr !== undefined) cfg.hr = !!b.hr || undefined;
+  if (b.founder !== undefined) cfg.founder = !!b.founder || undefined;
   // one HR employee per office, the same way as the project manager
-  if (cfg.hr && !e.cfg.hr) for (const other of o.employees.values()) if (other !== e && other.cfg.hr) { const oc = { ...other.cfg, hr: undefined }; writeAgentFile(oc); await other.applyConfig(oc); }
+  if (cfg.founder && !e.cfg.founder) for (const other of o.employees.values()) if (other !== e && other.cfg.founder) { const oc = { ...other.cfg, founder: undefined }; writeAgentFile(oc); await other.applyConfig(oc); }
   await saveEmployee(o, e, cfg);
   res.json(publicInfo(e));
 });
