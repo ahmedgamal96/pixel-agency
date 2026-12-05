@@ -20,9 +20,9 @@ import { runCodexTurn, skillsIndex, skillFile, type CodexItem } from "./codex.js
 import { runGeminiTurn, type GeminiEvent } from "./gemini.js";
 import { costOf } from "./prices.js";
 import { statusDigest } from "./digest.js";
-import { engineOf, geminiKey, openrouterCatalog, openrouterCostOf, openrouterEnv, openrouterSlug, markAuthFailed, AUTH_ERROR, type Engine } from "./providers.js";
+import { engineOf, activeModels, geminiKey, openrouterCatalog, openrouterCostOf, openrouterEnv, openrouterSlug, markAuthFailed, AUTH_ERROR, type Engine } from "./providers.js";
 import { isTransient, retryDelay, RETRY_DELAYS_MS } from "./retry.js";
-import { isUsageLimit, decideFallback } from "./fallback.js";
+import { isUsageLimit, decideFallback, defaultFallback } from "./fallback.js";
 import type { Board } from "./board.js";
 import { getQuota } from "./quota.js";
 import { listSkills, listProjectSkills } from "./agents.js";
@@ -1161,7 +1161,7 @@ export class Employee extends EventEmitter {
     const now = Date.now();
     const primary = this.cfg.model ?? "";
     const from = this.activeModel ?? primary;
-    const d = decideFallback({ current: from, primary, fallback: this.cfg.fallbackModel, quota: getQuota(), now, switches: k.switches ?? 0 });
+    const d = decideFallback({ current: from, primary, fallback: this.cfg.fallbackModel ?? defaultFallback(primary, activeModels()), quota: getQuota(), now, switches: k.switches ?? 0 });
     if (d.kind === "wait") { this.parkTask(board, k.id, d.until); this.parked = true; return false; }
     const replay = this.unanswered.slice();
     this.stopQuery(true);

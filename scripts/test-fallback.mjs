@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 
 const dist = path.resolve(import.meta.dirname, "..", "dist", "server");
-const { isUsageLimit, decideFallback } = await import(path.join(dist, "fallback.js"));
+const { isUsageLimit, decideFallback, defaultFallback } = await import(path.join(dist, "fallback.js"));
 
 // usage limit vs other errors
 for (const s of ["5-hour limit reached ∙ resets 3pm", "Weekly limit reached ∙ resets Mon 5pm", "Opus limit reached ∙ resets 9pm", "You've hit your limit · resets 5pm", "You've hit your usage limit. Try again in 3 hours.", "Claude usage limit reached. Your limit will reset at 5pm"])
@@ -34,6 +34,12 @@ assert.deepEqual(decideFallback({ current: "claude-opus-5-5", primary: "claude-o
   { kind: "wait", until: now + 30*60e3 });
 // Review Focus 2: switch cap -> wait, never a third switch
 assert.equal(decideFallback({ current: "claude-opus-5-5", primary: "claude-opus-5-5", fallback: "gpt-5.5-codex", quota: q(100, now + 2*H, 0, now), now, switches: 2 }).kind, "wait");
+// an employee that names no fallback gets the first active model of the other engine (Claude ↔ Codex)
+const active = [{ id: "claude-sonnet-5-5", provider: "claude" }, { id: "gpt-5.6", provider: "codex" }, { id: "gpt-5.6-mini", provider: "codex" }];
+assert.equal(defaultFallback("claude-opus-5-5", active), "gpt-5.6");
+assert.equal(defaultFallback("gpt-5.6", active), "claude-sonnet-5-5");
+assert.equal(defaultFallback("claude-opus-5-5", []), undefined);
+assert.equal(defaultFallback("gemini-2.5-flash", active), undefined);
 console.log("fallback decision ok");
 
 // ---- a board task on a used-up plan: it moves to the fallback model, or waits ----

@@ -17,6 +17,13 @@ export function isUsageLimit(detail: string | undefined): boolean {
   return USAGE_LIMIT.test(detail);
 }
 
+// The fallback of an employee that names none: the first active model of the other engine (Claude ↔ Codex).
+export function defaultFallback(primary: string, models: Array<{ id: string; provider: string }>): string | undefined {
+  const engine = engineOf(primary);
+  const other = engine === "claude" ? "codex" : engine === "codex" ? "claude" : undefined;
+  return other ? models.find((m) => m.provider === other)?.id : undefined;
+}
+
 const windowsOf = (engine: Engine, quota: Quota): Array<Window | null> =>
   engine === "claude" ? [quota.claude?.fiveHour ?? null, quota.claude?.week ?? null]
   : engine === "codex" ? [quota.codex?.primary ?? null, quota.codex?.secondary ?? null]
