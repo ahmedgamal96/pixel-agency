@@ -89,3 +89,86 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href &
   if (!cfg) { console.error(`No usable ${metaFile()} (pageId and pageToken are required): see docs/AGENCY.md`); process.exit(1); }
   for (const l of await checkMeta(cfg)) console.log(l);
 }
+
+// ---- publishing ----
+export interface Published { id: string; url: string }
+const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const POLL_MS = 2000, POLL_MAX = 60e3;
+
+function fileBlob(file: string): { blob: Blob; name: string } {
+  const data = fs.readFileSync(file);
+  const ext = path.extname(file).toLowerCase();
+  const type = ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : "image/jpeg";
+  return { blob: new Blob([new Uint8Array(data)], { type }), name: path.basename(file) };
+}
+
+export function metaClient(cfg: MetaConfig, f: Fetch = fetch, sleep: (ms: number) => Promise<void> = sleepMs) {
+  const g = <T = any>(method: "GET" | "POST", p: string, params?: Record<string, unknown> | FormData) => graph<T>(cfg, f, method, p, params ?? {});
+  // a photo uploaded to the page; unpublished ones give a media id (and a public URL Instagram can fetch)
+  const pagePhoto = async (file: string, published: boolean, caption?: string) => {
+    const form = new FormData();
+    const { blob, name } = fileBlob(file);
+    form.set("source", blob, name);
+    form.set("published", published ? "true" : "false");
+    if (caption) form.set("caption", caption);
+    return g<{ id: string; post_id?: string }>("POST", `/${cfg.pageId}/photos`, form);
+  };
+  const fbUrl = (id: string) => `https://www.facebook.com/${id}`;
+  return {
+    async publishFacebook(post: { text: string; images: string[] }): Promise<Published> {
+      if (!post.images.length) { const r = await g<{ id: string }>("POST", `/${cfg.pageId}/feed`, { message: post.text }); return { id: r.id, url: fbUrl(r.id) }; }
+      if (post.images.length === 1) { const r = await pagePhoto(post.images[0], true, post.text); const id = r.post_id ?? r.id; return { id, url: fbUrl(id) }; }
+      const media: Array<{ media_fbid: string }> = [];
+      for (const file of post.images) media.push({ media_fbid: (await pagePhoto(file, false)).id });
+      const r = await g<{ id: string }>("POST", `/${cfg.pageId}/feed`, { message: post.text, attached_media: media });
+      return { id: r.id, url: fbUrl(r.id) };
+    },
+    async publishInstagram(post: { text: string; images: string[] }): Promise<Published> {
+      if (!cfg.igUserId) throw new Error("no igUserId in meta.json");
+      if (!post.images.length) throw new Error("Instagram needs at least one image");
+      const urls: string[] = [];
+      for (const file of post.images) {
+        const { id } = await pagePhoto(file, false);
+        const r = await g<{ images?: Array<{ source: string }> }>("GET", `/${id}`, { fields: "images" });
+        if (!r.images?.[0]?.source) throw new Error("the uploaded image has no public URL");
+        urls.push(r.images[0].source);
+      }
+      let container: string;
+      if (urls.length === 1) container = (await g<{ id: string }>("POST", `/${cfg.igUserId}/media`, { image_url: urls[0], caption: post.text })).id;
+      else {
+        const children: string[] = [];
+        for (const u of urls) children.push((await g<{ id: string }>("POST", `/${cfg.igUserId}/media`, { image_url: u, is_carousel_item: "true" })).id);
+        container = (await g<{ id: string }>("POST", `/${cfg.igUserId}/media`, { media_type: "CAROUSEL", children: children.join(","), caption: post.text })).id;
+      }
+      for (let waited = 0; ; waited += POLL_MS) {
+        const st = (await g<{ status_code?: string }>("GET", `/${container}`, { fields: "status_code" })).status_code;
+        if (st === "FINISHED") break;
+        if (st === "ERROR" || st === "EXPIRED") throw new Error(`Instagram could not prepare the post (${st})`);
+        if (waited >= POLL_MAX) throw new Error("Instagram did not finish preparing the post within 60 s (status_code never FINISHED)");
+        await sleep(POLL_MS);
+      }
+      const { id } = await g<{ id: string }>("POST", `/${cfg.igUserId}/media_publish`, { creation_id: container });
+      const link = (await g<{ permalink?: string }>("GET", `/${id}`, { fields: "permalink" })).permalink ?? `https://www.instagram.com/`;
+      return { id, url: link };
+    },
+  };
+}
+export type MetaClient = ReturnType<typeof metaClient>;
+
+export interface PublishPayload { platforms: Array<"facebook" | "instagram">; captions: { facebook?: string; instagram?: string } }
+// The meta.publish handler's work: each platform once. A platform already in `progress` (an earlier try, or before a restart) is
+// skipped; each one is saved as soon as it is live, so a failure on the next does not post it again.
+export async function runPublish(client: MetaClient, p: PublishPayload, images: string[], progress: Record<string, unknown>, save: (x: Record<string, unknown>) => void): Promise<{ text: string; links: string[] }> {
+  const done: Record<string, Published> = { ...(progress as Record<string, Published>) };
+  for (const platform of p.platforms) {
+    if (done[platform]?.id) continue;
+    const text = p.captions[platform] ?? "";
+    try {
+      const r = platform === "facebook" ? await client.publishFacebook({ text, images }) : await client.publishInstagram({ text, images });
+      done[platform] = r;
+      save({ [platform]: r });
+    } catch (err) { throw new Error(`${platform === "facebook" ? "Facebook" : "Instagram"}: ${(err as Error).message}`); }
+  }
+  const links = p.platforms.map((x) => done[x]?.url).filter((x): x is string => !!x);
+  return { text: p.platforms.map((x) => `${x === "facebook" ? "Facebook" : "Instagram"}: ${done[x]?.url ?? "-"}`).join("\n"), links };
+}

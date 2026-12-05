@@ -368,6 +368,19 @@
       "liveNo": "before the last commit, so it does not run it yet",
       "rule": "When asked about the state, trust this summary and the board, not what you knew at the start of the session. If you cannot verify something, do not guess: say you could not verify it."
     },
+    "meta": {
+      "publishDesc": "Publish a post to the Facebook Page and/or Instagram, now or at a set time. It becomes a request: nothing goes out until Ahmed approves it, then the office posts it and sends you the links.",
+      "captionDesc": "The post text (used for every platform unless captions gives one per platform).",
+      "captionsDesc": "A different text per platform (Instagram allows 2200 characters).",
+      "imagesDesc": "Image files in your working folder (1 = a photo post, 2–10 = a carousel). Instagram needs at least one.",
+      "atDesc": "When to publish, in local time: \"YYYY-MM-DD HH:MM\". Leave out to publish once approved.",
+      "igNeedsImage": "Instagram needs at least one image.",
+      "tooManyImages": "10 images at most.",
+      "igCaptionLong": "The Instagram caption is longer than 2200 characters.",
+      "empty": "Nothing to publish: give a caption or images.",
+      "badTime": "The time must look like \"2026-12-10 18:30\" (local time).",
+      "publishSummary": "Publish on {platforms}: {text}"
+    },
     "actions": {
       "requestDesc": "Ask Ahmed to approve something you are about to do outside the office that no office tool does for you (for example posting or sending in the browser). Wait for the answer message before doing it; if it is refused or sent back, do not do it.",
       "summaryDesc": "One line: what you want to do, where.",

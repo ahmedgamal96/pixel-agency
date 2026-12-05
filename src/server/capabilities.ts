@@ -34,3 +34,11 @@ export function applyCapabilities(cfg: EmployeeConfig, ids: string[]): EmployeeC
   }
   return { ...cfg, chrome: chrome || undefined, integrations: integrations.length ? integrations : undefined, capabilities: ids.length ? [...ids] : undefined };
 }
+
+// The Meta capabilities (Phase 4): the office holds the token in meta.json; without it they are listed but not available.
+export function metaCapabilities(ready: boolean): Capability[] {
+  const why = ready ? {} : { why: "~/.pixel-office/meta.json is missing or has no pageId / pageToken (docs/AGENCY.md §10, then npm run meta:check)" };
+  return [
+    { id: "meta.publish", title: "النشر على فيسبوك وإنستجرام", description: "Publish posts (text, one image or a carousel) to the Facebook Page and Instagram, now or at a set time, each one after Ahmed approves it.", external: true, available: ready, ...why },
+  ];
+}

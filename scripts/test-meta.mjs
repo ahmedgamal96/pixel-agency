@@ -66,4 +66,101 @@ assert.equal(meta.strip(null, "plain"), "plain");
   assert.ok(calls.every((c) => c.query.access_token === TOKEN || /Bearer/.test(String(c.body ?? ""))), "the token goes to Graph only");
 }
 console.log("meta config ok");
+
+// ---- publishing ----
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "po-pub-"));
+const img = (n) => { const f = path.join(tmp, `p${n}.jpg`); fs.writeFileSync(f, Buffer.from([0xff, 0xd8, n])); return f; };
+const noSleep = async () => {};
+function graphFor({ igFails = false, pollsBeforeFinished = 2 } = {}) {
+  let nextId = 1000, polls = 0;
+  return fakeGraph({
+    "POST /111/feed": () => ({ id: `111_${++nextId}` }),
+    "POST /111/photos": (u, init) => ({ id: `${++nextId}`, ...(init.body.get("published") === "false" ? {} : { post_id: `111_${nextId}` }) }),
+    "/c?\\d+": (u) => u.searchParams.get("fields") === "images" ? { images: [{ source: `https://cdn.fb/${u.pathname.split("/").pop()}.jpg` }] }
+      : u.searchParams.get("fields") === "status_code" ? { status_code: ++polls > pollsBeforeFinished ? "FINISHED" : "IN_PROGRESS" }
+      : { permalink: `https://instagram.com/p/${u.pathname.split("/").pop()}` },
+    "POST /222/media": (u, init) => igFails ? { status: 400, body: { error: { message: `IG says no ${TOKEN}`, code: 9004 } } } : ({ id: `c${++nextId}` }),
+    "POST /222/media_publish": () => ({ id: `${++nextId}` }),
+  });
+}
+{
+  // Facebook: text → /feed; one image → /photos; several → unpublished photos then /feed with attached_media
+  let g = graphFor();
+  let c = meta.metaClient(cfg, g.f, noSleep);
+  let r = await c.publishFacebook({ text: "Hello", images: [] });
+  assert.deepEqual(g.calls.map((x) => `${x.method} ${x.path}`), ["POST /111/feed"]);
+  assert.match(r.url, /facebook\.com/);
+  g = graphFor(); c = meta.metaClient(cfg, g.f, noSleep);
+  await c.publishFacebook({ text: "One", images: [img(1)] });
+  assert.deepEqual(g.calls.map((x) => `${x.method} ${x.path}`), ["POST /111/photos"]);
+  assert.equal(g.calls[0].body.get("caption"), "One");
+  g = graphFor(); c = meta.metaClient(cfg, g.f, noSleep);
+  await c.publishFacebook({ text: "Three", images: [img(1), img(2), img(3)] });
+  assert.deepEqual(g.calls.map((x) => `${x.method} ${x.path}`), ["POST /111/photos", "POST /111/photos", "POST /111/photos", "POST /111/feed"]);
+  assert.ok(g.calls.slice(0, 3).every((x) => x.body.get("published") === "false"));
+  assert.equal(JSON.parse(new URLSearchParams(g.calls[3].body).get("attached_media")).length, 3);
+  // Instagram: one image → container, poll to FINISHED, publish, permalink; several → carousel
+  g = graphFor(); c = meta.metaClient(cfg, g.f, noSleep);
+  r = await c.publishInstagram({ text: "IG one", images: [img(1)] });
+  const igSteps = g.calls.map((x) => `${x.method} ${x.path.replace(/\d{4,}/, "N").replace(/c\d+/, "C")}`);
+  assert.deepEqual(igSteps.filter((x) => x.startsWith("POST")), ["POST /111/photos", "POST /222/media", "POST /222/media_publish"]);
+  assert.equal(g.calls.filter((x) => x.query.fields === "status_code").length, 3, "polled until FINISHED");
+  assert.match(r.url, /instagram\.com\/p\//);
+  const mediaBody = new URLSearchParams(g.calls.find((x) => x.path === "/222/media").body);
+  assert.match(mediaBody.get("image_url"), /^https:\/\/cdn\.fb\//);
+  assert.equal(mediaBody.get("caption"), "IG one");
+  g = graphFor(); c = meta.metaClient(cfg, g.f, noSleep);
+  await c.publishInstagram({ text: "IG three", images: [img(1), img(2), img(3)] });
+  const media = g.calls.filter((x) => x.path === "/222/media").map((x) => new URLSearchParams(x.body));
+  assert.equal(media.length, 4);
+  assert.ok(media.slice(0, 3).every((m) => m.get("is_carousel_item") === "true"));
+  assert.equal(media[3].get("media_type"), "CAROUSEL");
+  assert.equal(media[3].get("children").split(",").length, 3);
+  // a container that never finishes → an error after 60 s worth of polls
+  g = graphFor({ pollsBeforeFinished: 1e9 }); c = meta.metaClient(cfg, g.f, noSleep);
+  await assert.rejects(c.publishInstagram({ text: "x", images: [img(1)] }), /FINISHED|60/);
+}
+// the handler's run: Facebook ok + Instagram error → throws with Facebook kept in progress; the retry posts only Instagram
+{
+  let g = graphFor({ igFails: true });
+  let progress = {};
+  const payload = { platforms: ["facebook", "instagram"], captions: { facebook: "FB text", instagram: "IG text" } };
+  await assert.rejects(meta.runPublish(meta.metaClient(cfg, g.f, noSleep), payload, [img(1)], progress, (p) => { progress = { ...progress, ...p }; }), (e) => {
+    assert.ok(!e.message.includes(TOKEN), "stripped");
+    assert.match(e.message, /instagram/i);
+    return true;
+  });
+  assert.ok(progress.facebook?.id, "Facebook is kept");
+  assert.equal(progress.instagram, undefined);
+  g = graphFor();
+  const r = await meta.runPublish(meta.metaClient(cfg, g.f, noSleep), payload, [img(1)], progress, (p) => { progress = { ...progress, ...p }; });
+  assert.ok(!g.calls.some((x) => x.path.startsWith("/111/feed") || (x.path === "/111/photos" && x.body.get("published") !== "false")), "Facebook is not posted again");
+  assert.ok(g.calls.some((x) => x.path === "/222/media_publish"));
+  assert.equal(r.links.length, 2);
+  assert.ok(progress.instagram?.url);
+}
+// Review Focus 3 + 2 in the request model: a request left running after a restart goes back to approved (Facebook in its progress
+// stays), and is due once; an `at` in the past is due at once
+{
+  const { recover, due } = await import(path.join(dist, "approvals.js"));
+  const a = { id: 1, by: "s", capability: "meta.publish", kind: "meta.publish", summary: "p", preview: { text: "", images: [] }, payload: {}, status: "running", created: 1, tries: 1, triedAt: 5, progress: { facebook: { id: "111_1" } } };
+  const [b] = recover([a]);
+  assert.equal(b.status, "approved");
+  assert.deepEqual(b.progress, a.progress);
+  assert.deepEqual(due([b], 10, new Set(["meta.publish"])).map((x) => x.id), [1]);
+  assert.deepEqual(due([{ ...b, at: 9 }], 10, new Set()).map((x) => x.id), [1]);
+}
+// the capability: available only with a usable meta.json
+{
+  const { metaCapabilities } = await import(path.join(dist, "capabilities.js"));
+  const on = metaCapabilities(true).find((c) => c.id === "meta.publish");
+  assert.equal(on.title, "النشر على فيسبوك وإنستجرام");
+  assert.equal(on.external, true);
+  assert.equal(on.available, true);
+  const off = metaCapabilities(false).find((c) => c.id === "meta.publish");
+  assert.equal(off.available, false);
+  assert.match(off.why, /meta\.json/);
+}
+fs.rmSync(tmp, { recursive: true, force: true });
+console.log("meta publish ok");
 console.log("meta ok");

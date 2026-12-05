@@ -65,7 +65,7 @@ console.log("approvals model ok");
   const fs = (await import("node:fs")).default;
   const { startOffice } = await import("./office-harness.mjs");
   const off = await startOffice({
-    employees: { s: "capabilities: test\n", n: "" },
+    employees: { s: "capabilities: test, meta.publish\n", n: "" },
     env: { PIXEL_OFFICE_TEST_HANDLERS: "1", PIXEL_OFFICE_TICK_MS: "300" },
   });
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -128,6 +128,22 @@ console.log("approvals model ok");
     assert.equal((await fetch(`${off.O}/actions/${pic.id}/image/5`)).status, 404);
     const outside = await call("s", "request_approval", { summary: "Sneaky", details: "x", images: ["../../config.json"] });
     assert.equal(outside.isError, true, "a file outside the employee's folder is refused");
+    // meta_publish: only for holders; checked before it becomes a request; scheduled with a local time
+    assert.equal((await call("s", "meta_publish", { platforms: ["instagram"], caption: "no picture" })).isError, true, "Instagram needs an image");
+    assert.equal((await call("s", "meta_publish", { platforms: ["facebook"], caption: "x", images: Array(11).fill("pic.png") })).isError, true, "10 images at most");
+    assert.equal((await call("s", "meta_publish", { platforms: ["instagram"], caption: "y".repeat(2201), images: ["pic.png"] })).isError, true, "Instagram caption limit");
+    assert.equal((await call("s", "meta_publish", { platforms: ["facebook"], caption: "x", at: "tomorrow" })).isError, true, "time format");
+    const pub = await call("s", "meta_publish", { platforms: ["facebook", "instagram"], caption: "Weekend offer", captions: { instagram: "Weekend offer #ig" }, images: ["pic.png"], at: "2030-01-02 10:30" });
+    assert.equal(pub.isError, false, pub.text);
+    const pa = (await get("/actions?status=pending")).find((a) => a.kind === "meta.publish");
+    assert.equal(pa.capability, "meta.publish");
+    assert.equal(pa.at, new Date(2030, 0, 2, 10, 30).getTime());
+    assert.match(pa.preview.text, /Weekend offer #ig/);
+    assert.equal(pa.preview.images.length, 1);
+    assert.deepEqual(pa.payload.platforms, ["facebook", "instagram"]);
+    const np = await call("n", "meta_publish", { platforms: ["facebook"], caption: "x" }).catch((e) => ({ isError: true, text: e.message }));
+    assert.equal(np.isError, true);
+    assert.match(np.text, /not found/, "not listed for an employee without it");
   } catch (e) { console.error(off.log().slice(-3000)); throw e; }
   finally { await off.stop(); }
 }

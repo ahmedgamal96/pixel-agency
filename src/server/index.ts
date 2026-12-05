@@ -16,9 +16,10 @@ import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { teamStats, validateProposal, type Proposal, type ScheduleSpec, type Change } from "./org.js";
-import { listCapabilities, applyCapabilities } from "./capabilities.js";
+import { listCapabilities, applyCapabilities, metaCapabilities } from "./capabilities.js";
 import { officeToolDefs, type RequestIn } from "./office-tools.js";
-import { decide, due as dueActions, start as startAction, finish as finishAction, MAX_TRIES, type Action } from "./approvals.js";
+import { decide, due as dueActions, start as startAction, finish as finishAction, recover, MAX_TRIES, type Action } from "./approvals.js";
+import { loadMetaConfig, metaClient, runPublish, strip as stripToken, type PublishPayload } from "./meta.js";
 import { initSkills, skillCatalog, viewOfSkill, skillById, previewSkill, installSkill, uninstallSkill, installedIds } from "./skills.js";
 import { CATEGORIES, initIntegrations, listIntegrations, saveIntegration, checkIntegration, removeIntegration, entryOf, startOAuth, finishOAuth, addCustom, gateway, setOwnClient } from "./integrations.js";
 import { CLAUDE_MODELS, PROVIDERS, activeModels, isActiveModel, initProviders, providersReady, providerStatuses, updateProvider, installProvider, loginProvider, refreshProvider, canInstall, canLogin, type ProviderId } from "./providers.js";
@@ -258,6 +259,7 @@ const isParkNote = (text: string) => { const head = t("server.fallback.waiting",
 // The capability catalogue as it stands now: Chrome, and every Integration Market entry (available = connected and working).
 const capabilitiesNow = () => listCapabilities({
   integrations: listIntegrations().map((i) => ({ id: i.id, name: i.name, connected: i.added && i.ok !== false, writes: !i.readOnly && (i.tools ? i.tools.write > 0 : true) })),
+  extra: metaCapabilities(!!loadMetaConfig()),
 });
 const founderOf = (o: OfficeRt) => [...o.employees.values()].find((e) => e.cfg.founder);
 const orgCtx = (o: OfficeRt, pending: Proposal[]) => ({
@@ -363,6 +365,16 @@ if (process.env.PIXEL_OFFICE_TEST_HANDLERS === "1") {
   let runs = 0;
   registerHandler("test.echo", { capability: "test", retry: false, run: async (p) => ({ text: `echo ${(p as { text: string }).text} (run ${++runs})`, links: [] }) });
 }
+// Meta: the client is made per run from meta.json (the token never leaves this process).
+registerHandler("meta.publish", {
+  capability: "meta.publish", retry: true,
+  run: async (payload, _o, a, save) => {
+    const cfg = loadMetaConfig();
+    if (!cfg) throw new Error("meta.json is missing (docs/AGENCY.md §10)");
+    try { return await runPublish(metaClient(cfg), payload as PublishPayload, a.preview.images, a.progress ?? {}, save); }
+    catch (err) { throw new Error(stripToken(cfg, (err as Error).message)); }
+  },
+});
 interface ActionsDoc { next: number; actions: Action[] }
 const actionsFile = (o: OfficeRt) => path.join(o.store.dir, "actions.json");
 const loadActions = (o: OfficeRt): ActionsDoc => readJsonSafe<ActionsDoc>(actionsFile(o), () => ({ next: 1, actions: [] }),
@@ -458,9 +470,7 @@ function runDue(o: OfficeRt) {
 // After a restart: a request left running goes back to approved; its handler skips the steps its progress shows as done.
 function recoverActions(o: OfficeRt) {
   const doc = loadActions(o);
-  let changed = false;
-  for (const a of doc.actions) if (a.status === "running") { a.status = "approved"; a.tries = Math.max(0, a.tries - 1); changed = true; }
-  if (changed) saveActions(o, doc);
+  if (doc.actions.some((a) => a.status === "running")) saveActions(o, { ...doc, actions: recover(doc.actions) });
 }
 function decideAction(o: OfficeRt, id: number, to: "approved" | "rejected" | "sent_back", note?: string): { ok: true; a: Action } | { ok: false; status: number; error: string } {
   const doc = loadActions(o);

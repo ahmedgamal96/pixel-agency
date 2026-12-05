@@ -39,7 +39,7 @@ export interface RequestIn { capability: string; kind: string; summary: string; 
 
 export type Proposed = { ok: true; ids: number[]; group?: number } | { ok: false; error: string };
 
-export const OFFICE_TOOLS = ["remember", "propose_idea", "list_ideas", "promote_idea", "review_idea", "edit_idea", "list_colleagues", "message_colleague", "raise_hand", "share_note", "read_notes", "edit_note", "delete_note", "list_tasks", "update_task", "assign_task", "start_task", "colleague_activity", "read_goal", "list_capabilities", "team_stats", "propose_team", "propose_hire", "propose_change", "propose_retire", "propose_manager", "list_proposals", "request_approval", "list_my_requests"].map((n) => `mcp__office__${n}`);
+export const OFFICE_TOOLS = ["remember", "propose_idea", "list_ideas", "promote_idea", "review_idea", "edit_idea", "list_colleagues", "message_colleague", "raise_hand", "share_note", "read_notes", "edit_note", "delete_note", "list_tasks", "update_task", "assign_task", "start_task", "colleague_activity", "read_goal", "list_capabilities", "team_stats", "propose_team", "propose_hire", "propose_change", "propose_retire", "propose_manager", "list_proposals", "request_approval", "list_my_requests", "meta_publish"].map((n) => `mcp__office__${n}`);
 
 const text = (s: string, isError = false) => ({ content: [{ type: "text" as const, text: s }], ...(isError ? { isError: true } : {}) });
 
@@ -92,8 +92,43 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
     tool("test_echo", "test only", { text: z.string() }, async ({ text: s }) =>
       requested(colleagues.request(self, { capability: "test", kind: "test.echo", summary: `echo ${s}`, preview: { text: s, images: [] }, payload: { text: s } }))),
   ] : [];
+  const holds = (c: string) => !!self.cfg.capabilities?.includes(c);
+  // "YYYY-MM-DD HH:MM" in the Mac's local time → ms; undefined for no time; NaN for a bad one
+  const localTime = (v?: string) => {
+    if (!v?.trim()) return undefined;
+    const m = /^\s*(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})\s*$/.exec(v);
+    if (!m) return NaN;
+    const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]));
+    return d.getMonth() === Number(m[2]) - 1 && Number(m[4]) < 24 && Number(m[5]) < 60 ? d.getTime() : NaN;
+  };
+  // ---- Meta tools: listed only for an employee holding the capability; the office checks it again on every request ----
+  const metaTools = [
+    ...(holds("meta.publish") ? [tool("meta_publish", t("server.meta.publishDesc"), {
+      platforms: z.array(z.enum(["facebook", "instagram"])).min(1),
+      caption: z.string().describe(t("server.meta.captionDesc")),
+      captions: z.object({ facebook: z.string().optional(), instagram: z.string().optional() }).optional().describe(t("server.meta.captionsDesc")),
+      images: z.array(z.string()).optional().describe(t("server.meta.imagesDesc")),
+      at: z.string().optional().describe(t("server.meta.atDesc")),
+    }, async ({ platforms, caption, captions, images, at }) => {
+      const list = [...new Set(platforms)], files = images ?? [];
+      const cap = { facebook: captions?.facebook ?? caption, instagram: captions?.instagram ?? caption };
+      if (list.includes("instagram") && !files.length) return text(t("server.meta.igNeedsImage"), true);
+      if (files.length > 10) return text(t("server.meta.tooManyImages"), true);
+      if (list.includes("instagram") && cap.instagram.length > 2200) return text(t("server.meta.igCaptionLong"), true);
+      if (!list.some((p) => cap[p].trim()) && !files.length) return text(t("server.meta.empty"), true);
+      const when = localTime(at);
+      if (Number.isNaN(when)) return text(t("server.meta.badTime"), true);
+      const preview = list.map((p) => `${p === "facebook" ? "Facebook" : "Instagram"}:\n${cap[p]}`).join("\n\n");
+      const first = (cap.facebook || cap.instagram).replace(/\s+/g, " ").slice(0, 80);
+      return requested(colleagues.request(self, {
+        capability: "meta.publish", kind: "meta.publish", summary: t("server.meta.publishSummary", { platforms: list.map((p) => (p === "facebook" ? "Facebook" : "Instagram")).join(" + "), text: first }),
+        preview: { text: preview, images: files }, payload: { platforms: list, captions: Object.fromEntries(list.map((p) => [p, cap[p]])) }, ...(when !== undefined ? { at: when } : {}),
+      }));
+    })] : []),
+  ];
   return [
       ...testTools,
+      ...metaTools,
       // ---- the approval gate (everyone) ----
       tool("request_approval", t("server.actions.requestDesc"), {
         summary: z.string().describe(t("server.actions.summaryDesc")), details: z.string().describe(t("server.actions.detailsDesc")),

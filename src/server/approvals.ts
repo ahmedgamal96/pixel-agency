@@ -42,3 +42,9 @@ export function finish(a: Action, r: { ok: true; text: string; links: string[] }
   if (r.ok) { const { error: _e, ...rest } = a; return { ...rest, status: "done", result: { text: r.text, links: r.links }, triedAt: now }; }
   return { ...a, status: "failed", error: r.error, triedAt: now };
 }
+
+// After a restart: a request left running goes back to approved, that try not counted; its progress stays, so the handler skips
+// the steps already done.
+export function recover(actions: Action[]): Action[] {
+  return actions.map((a) => (a.status === "running" ? { ...a, status: "approved" as const, tries: Math.max(0, a.tries - 1) } : a));
+}
