@@ -38,5 +38,48 @@ initRuntime({ offices: [office], taskSessions: true, refreshHours: 24, memoryFil
 }
 console.log("hr departments ok");
 
+// ---- team stats ----
+const { teamStats, validateProposal } = await import(path.join(dist, "server", "hr.js"));
+{
+  const now = Date.parse("2026-12-10T12:00:00Z"), D = 86400e3;
+  const k = (id, owner, status, ageDays, notes = []) => ({ id, owner, status, title: `t${id}`, detail: "", createdBy: "user", created: now - ageDays * D, updated: now - ageDays * D, notes });
+  const park = { ts: now - 2 * D, by: "system", text: "Both plans are used up. The task starts again by itself at 17:00." };
+  const tasks = [
+    k(1, "a", "done", 1), k(2, "a", "done", 9), k(3, "a", "review", 2), k(4, "a", "blocked", 3, [park]),
+    k(5, "b", "todo", 1), k(6, "b", "doing", 6), k(7, "b", "done", 10),
+    k(8, "ghost", "todo", 1), k(9, "ghost", "done", 1),
+  ];
+  const st = teamStats(tasks, [{ id: "a", name: "A", department: "المحتوى", lastActivity: now - D }, { id: "b", name: "B", lastActivity: now - 8 * D }], now);
+  const a = st.members.find((m) => m.id === "a"), b = st.members.find((m) => m.id === "b");
+  assert.deepEqual([a.done, a.review, a.blocked, a.open, a.limitParks], [1, 1, 1, 0, 1], "only the last 7 days count");
+  assert.deepEqual([b.done, b.open], [0, 2]);
+  assert.equal(a.department, "المحتوى");
+  assert.equal(b.lastActive, now - 8 * D);
+  assert.equal(st.unowned, 1, "open tasks of someone who is not on the team");
+}
+// ---- proposal validation ----
+{
+  const hire = { kind: "hire", by: "hr", reason: "too much content work", hire: { name: "Mona", role: "كاتبة محتوى", department: "المحتوى", prompt: "You write Arabic posts." } };
+  const ctx = { employeeIds: ["hr", "a", "b"], headcount: 3, max: 12, pending: [], hrId: "hr" };
+  const ok = (p, c = ctx) => { const r = validateProposal(p, c); assert.equal(r.ok, true, JSON.stringify(r)); return r.value; };
+  const no = (p, why, c = ctx) => assert.equal(validateProposal(p, c).ok, false, why);
+  assert.equal(ok(hire).hire.permissionMode, "default");
+  assert.equal(ok({ ...hire, hire: { ...hire.hire, permissionMode: "acceptEdits" } }).hire.permissionMode, "acceptEdits");
+  ok({ kind: "edit", by: "hr", reason: "keeps getting sent back", target: "a", prompt: "New instructions." });
+  ok({ kind: "retire", by: "hr", reason: "idle all week", target: "b" });
+  no({ ...hire, reason: "" }, "missing reason");
+  for (const f of ["name", "role", "department", "prompt"]) no({ ...hire, hire: { ...hire.hire, [f]: "" } }, `hire without ${f}`);
+  // Review Focus 4: any other permission mode is refused, never coerced
+  for (const m of ["bypassPermissions", "dontAsk", "x"]) no({ ...hire, hire: { ...hire.hire, permissionMode: m } }, m);
+  no(hire, "at the cap", { ...ctx, headcount: 12 });
+  no(hire, "cap counts pending hires", { ...ctx, headcount: 11, pending: [{ id: 1, kind: "hire", status: "pending", by: "hr", reason: "r", created: 0, hire: { ...hire.hire, role: "other" } }] });
+  no(hire, "same role already pending", { ...ctx, pending: [{ id: 1, kind: "hire", status: "pending", by: "hr", reason: "r", created: 0, hire: hire.hire }] });
+  no({ kind: "edit", by: "hr", reason: "r", target: "nobody", prompt: "p" }, "unknown target");
+  no({ kind: "retire", by: "hr", reason: "r", target: "hr" }, "HR cannot target itself");
+  no({ kind: "edit", by: "hr", reason: "r", target: "a" }, "edit without prompt");
+  no({ kind: "promote", by: "hr", reason: "r" }, "unknown kind");
+}
+console.log("hr proposals ok");
+
 fs.rmSync(home, { recursive: true, force: true });
 console.log("hr ok");
