@@ -7,7 +7,8 @@ import type { Quota } from "../server/quota.js";
 import { officeClient, telegramClient, type OfficeClient, type TelegramClient } from "./api.js";
 import type { Proposal } from "../server/org.js";
 import type { Capability } from "../server/capabilities.js";
-import { type Button, type Member, ALREADY_CLOSED, APPROVED, REJECTED, eveningReport, morningReport, parseCallback, problemCard, proposalCard, reviewCard, teamCard } from "./format.js";
+import { type Button, type Member, ALREADY_CLOSED, APPROVED, REJECTED, actionCard, actionOutcome, eveningReport, morningReport, parseCallback, problemCard, proposalCard, reviewCard, teamCard } from "./format.js";
+import type { Action } from "../server/approvals.js";
 
 // The Telegram bot: Ahmed follows the office and approves work from his phone. A separate process that talks to the office
 // only through its local REST API. It answers one chat (TELEGRAM_CHAT_ID); everything else is ignored without a word.
@@ -23,6 +24,10 @@ export interface Deps {
 export interface BotState {
   awaitingNote?: number; // after "send back": the next text is the note for this task
   awaitingTeamNote?: number; // after "reject all" on a team: the next text is the note to the founder
+  awaitingActionNote?: number; // after "send back" on a request: the next text is the note to the employee
+  actionCards?: Map<number, number>; // request id → the message id of its card (results reply to it)
+  actionsSeen?: Set<string>; // what the watcher already sent: "card:<id>" and "<id>:<status>:<tries>"
+  actionsPrimed?: boolean;
   quiet?: Set<number>;   // tasks the bot itself just changed: the next board diff sends no card for them
 }
 
@@ -46,6 +51,13 @@ export async function handleUpdate(update: Update, deps: Deps): Promise<void> {
   if (cq) return onButton(cq, deps, state);
   const text = String(update.message?.text ?? "").trim();
   if (!text) return;
+  if (!text.startsWith("/") && state.awaitingActionNote !== undefined) {
+    const id = state.awaitingActionNote;
+    state.awaitingActionNote = undefined;
+    try { await deps.office.sendBackAction(id, text); } catch { await deps.tg.send(ALREADY_CLOSED); return; } // decided meanwhile
+    await deps.tg.send(`↩️ الطلب #${id} رجع للموظف بملاحظتك.`);
+    return;
+  }
   if (!text.startsWith("/") && state.awaitingTeamNote !== undefined) {
     const g = state.awaitingTeamNote;
     state.awaitingTeamNote = undefined;
@@ -63,7 +75,7 @@ export async function handleUpdate(update: Update, deps: Deps): Promise<void> {
     await deps.tg.send(`↩️ رجعت #${id} بالتعديل وبدأت تاني.`);
     return;
   }
-  if (text.startsWith("/")) state.awaitingNote = state.awaitingTeamNote = undefined; // a command ends a pending note
+  if (text.startsWith("/")) state.awaitingNote = state.awaitingTeamNote = state.awaitingActionNote = undefined; // a command ends a pending note
   const [cmd, ...rest] = text.split(/\s+/);
   if (cmd === "/task") {
     const [owner, ...words] = rest;
@@ -102,6 +114,7 @@ async function onButton(cq: any, deps: Deps, state: NonNullable<Deps["state"]>) 
   if (!p) { await deps.tg.answer(cq.id); return; }
   if (p.act === "oa" || p.act === "or") return onProposalButton(cq, p.act, p.id, deps);
   if (p.act === "ga" || p.act === "gr") return onTeamButton(cq, p.act, p.id, deps, state);
+  if (p.act === "xa" || p.act === "xr" || p.act === "xs") return onActionButton(cq, p.act, p.id, deps, state);
   const k = (await deps.office.board()).tasks.find((x) => x.id === p.id);
   if (!k || k.status !== "review") { await deps.tg.answer(cq.id, ALREADY_CLOSED); return; } // Review Focus 5
   const msgId = Number(cq.message?.message_id);
@@ -118,6 +131,48 @@ async function onButton(cq: any, deps: Deps, state: NonNullable<Deps["state"]>) 
     state.awaitingNote = k.id;
     await deps.tg.answer(cq.id);
     await deps.tg.send(`✏️ ابعت التعديل المطلوب على #${k.id} «${k.title}» في رسالة.`);
+  }
+}
+
+// A request through the approval gate. Approve → the office runs it and the watcher sends the outcome; send back → the next text is the note.
+async function onActionButton(cq: any, act: "xa" | "xr" | "xs", id: number, deps: Deps, state: BotState) {
+  const a = (await deps.office.actions()).find((x) => x.id === id);
+  if (!a || a.status !== "pending") { await deps.tg.answer(cq.id, ALREADY_CLOSED); return; } // Review Focus 1
+  const msgId = Number(cq.message?.message_id);
+  if (act === "xs") {
+    state.awaitingActionNote = id;
+    await deps.tg.answer(cq.id);
+    await deps.tg.send(`✏️ ابعت التعديل المطلوب على الطلب #${id} في رسالة.`);
+    return;
+  }
+  try { if (act === "xa") await deps.office.approveAction(id); else await deps.office.rejectAction(id); }
+  catch (err) { await deps.tg.answer(cq.id); if (msgId) await deps.tg.edit(msgId, `⚠️ الطلب #${id}: ${errorText(err)}`); return; }
+  await deps.tg.answer(cq.id);
+  if (msgId) await deps.tg.edit(msgId, `${act === "xa" ? `${APPROVED}، بيتنفذ` : REJECTED}: الطلب #${id} — ${a.summary}${a.at && act === "xa" ? " (في ميعاده)" : ""}`);
+}
+
+// The watcher's part for requests: a new pending one → its images, then its card; an outcome (done / failed) → one line replying to
+// the card. On start-up, requests that already ended are only remembered.
+export async function syncActions(deps: Deps, actions: Action[], employees: Member[], caps: Capability[]) {
+  const state = (deps.state ??= {});
+  const seen = (state.actionsSeen ??= new Set()), cards = (state.actionCards ??= new Map());
+  const key = (a: Action) => `${a.id}:${a.status}:${a.tries}`;
+  if (!state.actionsPrimed) { state.actionsPrimed = true; for (const a of actions) if (a.status !== "pending") { seen.add(`card:${a.id}`); seen.add(key(a)); } }
+  for (const a of actions) {
+    if (a.status === "pending" && !seen.has(`card:${a.id}`)) {
+      seen.add(`card:${a.id}`);
+      const name = employees.find((e) => e.id === a.by)?.name ?? a.by;
+      if (a.preview.images.length) {
+        const files: Array<{ data: Buffer; name: string }> = [];
+        for (let n = 0; n < Math.min(10, a.preview.images.length); n++) { try { files.push(await deps.office.actionImage(a.id, n)); } catch {} }
+        if (files.length) await deps.tg.sendPhotos(files, `طلب #${a.id}`);
+      }
+      const c = actionCard(a, name, caps);
+      cards.set(a.id, (await deps.tg.send(c.text, c.buttons)).message_id);
+      continue;
+    }
+    const line = actionOutcome(a);
+    if (line && !seen.has(key(a))) { seen.add(key(a)); await deps.tg.send(line, undefined, cards.get(a.id)); }
   }
 }
 
@@ -229,6 +284,7 @@ async function main() {
         const prev = snapshot;
         snapshot = new Map(board.tasks.map((k: Task) => [k.id, k.status]));
         if (prev) for (const c of diffBoard(prev, board, employees, quota, deps.state!)) await tg.send(c.text, c.buttons);
+        await syncActions(deps, await office.actions(), employees, await office.capabilities());
         const pending = await office.proposals("pending");
         if (pending.some((p) => !seenProposals.has(p.id))) for (const c of newProposalCards(seenProposals, pending, employees, await office.capabilities())) await tg.send(c.text, c.buttons);
         if (hhmmOf(now) >= morning && sent.morning !== dayOf(now)) { sent.morning = dayOf(now); await tg.send(morningReport(board, quota, employees)); }

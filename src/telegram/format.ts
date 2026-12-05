@@ -2,6 +2,7 @@ import type { Task } from "../server/board.js";
 import type { Quota, Window } from "../server/quota.js";
 import type { Proposal, HireSpec, ScheduleSpec, Change } from "../server/org.js";
 import type { Capability } from "../server/capabilities.js";
+import type { Action } from "../server/approvals.js";
 
 // What the bot says. Pure: boards, quotas and clocks come in, text and button payloads go out. The bot has one reader
 // (Ahmed), so the Arabic texts live here instead of in locales/.
@@ -83,10 +84,11 @@ export function problemCard(task: Task | null, quota: Quota): string {
   return `⚠️ مهمة #${task.id} «${task.title}» واقفة.${note ? `\n${note}` : ""}${task.limitWaitUntil ? `\nهتبدأ تاني لوحدها الساعة ${hhmm(task.limitWaitUntil)}.` : ""}`;
 }
 
-export type CallbackAct = "ap" | "rj" | "sb" | "oa" | "or" | "ga" | "gr";
-// ap / rj / sb: a task in review (approve, reject, send back); oa / or: one founder proposal; ga / gr: a whole team (its group)
+export type CallbackAct = "ap" | "rj" | "sb" | "oa" | "or" | "ga" | "gr" | "xa" | "xr" | "xs";
+// ap / rj / sb: a task in review (approve, reject, send back); oa / or: one founder proposal; ga / gr: a whole team (its group);
+// xa / xr / xs: a request through the approval gate (approve, reject, send back)
 export const parseCallback = (data: string): { act: CallbackAct; id: number } | null => {
-  const m = /^(ap|rj|sb|oa|or|ga|gr):(\d+)$/.exec(data ?? "");
+  const m = /^(ap|rj|sb|oa|or|ga|gr|xa|xr|xs):(\d+)$/.exec(data ?? "");
   return m ? { act: m[1] as CallbackAct, id: Number(m[2]) } : null;
 };
 
@@ -149,4 +151,20 @@ export function teamCard(group: Proposal[], caps: Capability[]): { text: string;
   });
   lines.push("", "تقدر توافق على الكل مرة واحدة، أو ترفض واحد بس من الكارت بتاعه.");
   return { text: lines.join("\n"), buttons: [{ text: "✅ وافق على الكل", data: `ga:${g}` }, { text: "❌ ارفض الكل", data: `gr:${g}` }] };
+}
+
+// A request through the approval gate: who asks, for what (the capability's title), what exactly goes out, and when.
+const dayTime = (ms: number) => { const d = new Date(ms); return `${d.getDate()}/${d.getMonth() + 1} ${hhmm(ms)}`; };
+export function actionCard(a: Action, employeeName: string, caps: Capability[] = []): { text: string; buttons: Button[] } {
+  const what = a.kind === "manual" ? "طلب موافقة" : caps.find((c) => c.id === a.capability)?.title ?? a.capability;
+  const lines = [`🔐 طلب #${a.id} من ${employeeName} — ${what}`, "", a.summary];
+  if (a.at) lines.push(`🕒 الميعاد: ${dayTime(a.at)}`);
+  if (a.preview.images.length) lines.push(`🖼 ${a.preview.images.length} صورة (فوق)`);
+  if (a.preview.text) lines.push("", clip(a.preview.text, 1500));
+  return { text: lines.join("\n"), buttons: [{ text: "✅ موافق", data: `xa:${a.id}` }, { text: "❌ رفض", data: `xr:${a.id}` }, { text: "✏️ رجّعه بتعديل", data: `xs:${a.id}` }] };
+}
+export function actionOutcome(a: Action): string | undefined {
+  if (a.status === "done") return `✅ الطلب #${a.id} اتنفذ: ${a.summary}${a.result?.text ? `\n${a.result.text}` : ""}${a.result?.links.length ? `\n${a.result.links.join("\n")}` : ""}`;
+  if (a.status === "failed") return `⚠️ الطلب #${a.id} متنفذش: ${a.error ?? ""}${a.tries < 3 ? " (هيتجرب تاني لوحده لو ينفع)" : ""}`;
+  return undefined;
 }

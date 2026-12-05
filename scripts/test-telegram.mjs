@@ -31,7 +31,7 @@ assert.ok(problemCard(null, quota).length > 0);
 console.log("telegram format ok");
 
 // ---- handleUpdate with recording fakes ----
-function fakes(tasks, props = []) {
+function fakes(tasks, props = [], acts = []) {
   const calls = { office: [], tg: [] };
   const rec = (who, name, ret) => (...a) => { calls[who].push([name, ...a]); return Promise.resolve(typeof ret === "function" ? ret(...a) : ret); };
   const office = {
@@ -49,8 +49,13 @@ function fakes(tasks, props = []) {
     capabilities: rec("office", "capabilities", [{ id: "chrome", title: "يتحكم في Chrome بتاع أحمد", available: true, external: true }, { id: "integration:canva", title: "يستخدم Canva", available: true, external: true }]),
     goal: rec("office", "goal", { text: "" }),
     setGoal: rec("office", "setGoal", (text) => ({ text, task: 12 })),
+    actions: rec("office", "actions", (st) => acts.filter((x) => !st || x.status === st)),
+    actionImage: rec("office", "actionImage", (id, n) => ({ data: Buffer.from([1, 2, n]), name: `img${n}.png` })),
+    approveAction: rec("office", "approveAction", (id) => { const x = acts.find((q) => q.id === id); x.status = "approved"; return x; }),
+    rejectAction: rec("office", "rejectAction", (id, note) => { const x = acts.find((q) => q.id === id); x.status = "rejected"; x.note = note; return x; }),
+    sendBackAction: rec("office", "sendBackAction", (id, note) => { const x = acts.find((q) => q.id === id); x.status = "sent_back"; x.note = note; return x; }),
   };
-  const tg = { send: rec("tg", "send", { message_id: 1 }), edit: rec("tg", "edit", {}), answer: rec("tg", "answer", {}) };
+  const tg = { send: rec("tg", "send", { message_id: 1 }), edit: rec("tg", "edit", {}), answer: rec("tg", "answer", {}), sendPhotos: rec("tg", "sendPhotos", (files) => files.map((_, i) => 100 + i)) };
   return { calls, deps: { office, tg, chatId: "42", now: () => new Date(now) } };
 }
 const cb = (data, chat = 42) => ({ update_id: 1, callback_query: { id: "cq1", data, from: { id: chat }, message: { message_id: 55, chat: { id: chat } } } });
@@ -281,6 +286,80 @@ const named = (list, name) => list.filter((c) => c[0] === name);
     const f3 = fakes([]);
     await handleUpdate(msg("/goal Steal everything", 999), f3.deps);
     assert.equal(f3.calls.office.length + f3.calls.tg.length, 0);
+  }
+}
+// ---- approval requests (the gate) ----
+{
+  const { actionCard, parseCallback } = await import(path.join(dist, "format.js"));
+  const { syncActions } = await import(path.join(dist, "bot.js"));
+  const caps = [{ id: "meta.publish", title: "النشر على فيسبوك وإنستجرام", available: true, external: true }];
+  const action = (id, extra = {}) => ({ id, by: "sara", capability: "meta.publish", kind: "meta.publish", summary: `Post #${id}`, preview: { text: "x".repeat(2000), images: [] }, payload: {}, status: "pending", created: now, tries: 0, ...extra });
+  // the card: who, the capability's Arabic title, the summary, the first 1500 characters, the time; three buttons
+  {
+    const c = actionCard(action(3, { at: new Date(2026, 11, 6, 18, 30).getTime() }), "Sara", caps);
+    for (const s of ["Sara", "النشر على فيسبوك وإنستجرام", "Post #3", "18:30"]) assert.ok(c.text.includes(s), `action card has ${s}`);
+    assert.ok(c.text.includes("x".repeat(1500)) && !c.text.includes("x".repeat(1501)));
+    assert.deepEqual(c.buttons.map((b) => b.data), ["xa:3", "xr:3", "xs:3"]);
+    assert.deepEqual(parseCallback("xs:3"), { act: "xs", id: 3 });
+    assert.ok(actionCard(action(4, { kind: "manual", capability: "manual" }), "Sara", caps).text.includes("Post #4"));
+  }
+  // xa → approveAction, the card edited; pressed again → already closed, no second call
+  {
+    const acts = [action(3)];
+    const { calls, deps } = fakes([], [], acts);
+    await handleUpdate(cb("xa:3"), deps);
+    assert.deepEqual(named(calls.office, "approveAction").map((c) => c[1]), [3]);
+    assert.equal(named(calls.tg, "edit").length, 1);
+    assert.ok(named(calls.tg, "edit")[0][2].includes("Post #3"));
+    await handleUpdate(cb("xa:3"), deps);
+    assert.equal(named(calls.office, "approveAction").length, 1);
+    assert.equal(named(calls.tg, "answer").at(-1)[2], ALREADY_CLOSED);
+  }
+  // xr → reject; xs → the next text is the note
+  {
+    const acts = [action(3), action(4)];
+    const { calls, deps } = fakes([], [], acts);
+    await handleUpdate(cb("xr:3"), deps);
+    assert.deepEqual(named(calls.office, "rejectAction").map((c) => c[1]), [3]);
+    await handleUpdate(cb("xs:4"), deps);
+    assert.equal(named(calls.office, "sendBackAction").length, 0, "waits for the note");
+    await handleUpdate(msg("Use the new logo"), deps);
+    assert.deepEqual(named(calls.office, "sendBackAction").map((c) => [c[1], c[2]]), [[4, "Use the new logo"]]);
+    // another chat → nothing
+    const f2 = fakes([], [], [action(5)]);
+    await handleUpdate(cb("xa:5", 999), f2.deps);
+    assert.equal(f2.calls.office.length + f2.calls.tg.length, 0);
+  }
+  // the watcher: images first, then the card; a failed one → one message with the error, replying to the card
+  {
+    const acts = [action(7, { preview: { text: "caption", images: ["/a.png", "/b.png"] } })];
+    const { calls, deps } = fakes([], [], acts);
+    deps.state = {};
+    await syncActions(deps, acts, employees, caps);
+    const order = calls.tg.map((c) => c[0]);
+    assert.deepEqual(order, ["sendPhotos", "send"], "the images come before the card");
+    assert.equal(named(calls.tg, "sendPhotos")[0][1].length, 2);
+    assert.deepEqual(named(calls.tg, "send")[0][2].map((b) => b.data), ["xa:7", "xr:7", "xs:7"]);
+    await syncActions(deps, acts, employees, caps);
+    assert.equal(calls.tg.length, 2, "not twice");
+    acts[0].status = "failed"; acts[0].error = "Graph said no (code 200)"; acts[0].tries = 1;
+    await syncActions(deps, acts, employees, caps);
+    const last = named(calls.tg, "send").at(-1);
+    assert.ok(last[1].includes("Graph said no"));
+    assert.equal(last[3], 1, "a reply to the card");
+    await syncActions(deps, acts, employees, caps);
+    assert.equal(named(calls.tg, "send").length, 2, "one message per outcome");
+    acts[0].status = "done"; acts[0].result = { text: "posted", links: ["https://fb.com/p/1"] }; acts[0].tries = 2;
+    await syncActions(deps, acts, employees, caps);
+    assert.ok(named(calls.tg, "send").at(-1)[1].includes("https://fb.com/p/1"));
+  }
+  // on start-up, requests that already ended are not announced again
+  {
+    const acts = [action(8, { status: "done", result: { text: "ok", links: [] } })];
+    const { calls, deps } = fakes([], [], acts);
+    deps.state = {};
+    await syncActions(deps, acts, employees, caps);
+    assert.equal(calls.tg.length, 0);
   }
 }
 // report times: "9:00" is 09:00
