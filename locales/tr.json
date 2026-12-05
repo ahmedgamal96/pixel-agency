@@ -394,6 +394,8 @@
       "cap": "The team is at its cap of {max} employees.",
       "targetGone": "{id} is not on the team any more.",
       "goalEmpty": "The goal is empty.",
+      "rejectedTask": "Ahmed rejected {ids}: read his note",
+      "rejectedTaskDetail": "Ahmed rejected proposal {ids} with this note:\n\n{note}\n\nRead it (list_proposals shows the proposal), then send a revised proposal that answers it, or drop the idea if the note says so.",
       "goalTask": "The goal changed: review the team",
       "goalTaskDetail": "Ahmed set the company goal:\n\n{goal}\n\nRead it with read_goal and list_capabilities, compare it with the team you have, and send the changes as proposals (propose_team for new people)."
     }

@@ -214,7 +214,9 @@ process.stdin.resume(); process.stdin.on("end", () => {
     const refused = await call(aUrl, "propose_hire", hire);
     assert.equal(refused.isError, true, "only HR proposes");
     assert.match(refused.text, /founder/);
-    const made = await call(hrUrl, "propose_hire", { ...hire, fallback_model: "no-such-model" });
+    const unknownModel = await call(hrUrl, "propose_hire", { ...hire, fallback_model: "no-such-model" });
+    assert.equal(unknownModel.isError, true, "an unknown model is refused when proposed (final review), not dropped at approval");
+    const made = await call(hrUrl, "propose_hire", hire);
     assert.equal(made.isError, false, made.text);
     let pending = await (await fetch(O + "/org/proposals?status=pending")).json();
     assert.equal(pending.length, 1);
@@ -238,7 +240,7 @@ process.stdin.resume(); process.stdin.on("end", () => {
     assert.equal(mona.founder, false);
     const md = fs.readFileSync(path.join(ohome, "employees", mona.id, "agent.md"), "utf8");
     assert.ok(!/permissionMode:\s*(bypassPermissions|dontAsk|acceptEdits|plan)/.test(md), "hired with the default permission mode");
-    assert.ok(!md.includes("no-such-model"), "an unknown fallback model is dropped (the default fallback is used)");
+    assert.ok(!md.includes("no-such-model"));
     const events = await (await fetch(O + "/activity?limit=50")).json();
     const evs = Array.isArray(events) ? events : events.events;
     assert.ok(evs.some((e) => e.kind === "hired" && e.emp === mona.id), "a hired event");
@@ -392,10 +394,51 @@ fs.rmSync(home, { recursive: true, force: true });
     assert.equal(roster.find((e) => e.id === hala.id).manager, true);
     assert.equal(roster.find((e) => e.id === "m").manager, false);
     assert.match((await call("f", "team_stats", {})).text, new RegExp(hala.id));
+
+    // final review: a model the office does not know is refused when proposed (not dropped silently at approval)
+    const bogus = await call("f", "propose_change", { employee: "m", reason: "r", change: { model: "gpt-bogus-9" } });
+    assert.equal(bogus.isError, true);
+    assert.match(bogus.text, /model/);
+    // final review: tools Ahmed gives by hand show in the employee's capabilities (the edit card's "before")
+    assert.equal((await put("/employees/m/chrome", { on: true })).status, 200);
+    assert.ok((await get("/employees")).find((e) => e.id === "m").capabilities.includes("chrome"));
+    // final review: a rejection note reaches the founder as an open task
+    assert.equal((await call("f", "propose_change", { employee: "m", reason: "r", change: { role: "lead" } })).isError, false);
+    const toReject = (await get("/org/proposals?status=pending")).find((p) => p.kind === "edit" && p.target === "m");
+    assert.equal((await post(`/org/proposals/${toReject.id}/reject`, { note: "NOTE-77 too vague" })).status, 200);
+    const noteTask = (await get("/board")).tasks.find((k) => k.owner === "f" && k.status !== "done" && k.detail.includes("NOTE-77"));
+    assert.ok(noteTask, "the founder has a task carrying the note");
+    // a rejection without a note gives no task
+    assert.equal((await call("f", "propose_change", { employee: "m", reason: "r", change: { role: "lead 2" } })).isError, false);
+    const quiet = (await get("/org/proposals?status=pending")).find((p) => p.kind === "edit" && p.target === "m");
+    const before = (await get("/board")).tasks.length;
+    await post(`/org/proposals/${quiet.id}/reject`, {});
+    assert.equal((await get("/board")).tasks.length, before);
   } catch (e) { console.error(off.log().slice(-3000)); throw e; }
   finally { await off.stop(); }
 }
 console.log("org founder office ok");
+
+// final review: proposals left pending in a Phase 2 hr.json still apply after the upgrade
+{
+  const legacy = { next: 3, proposals: [
+    { id: 1, kind: "hire", by: "f", reason: "r", status: "pending", created: 1, hire: { name: "Old Hire", role: "writer", department: "المحتوى", prompt: "You write.", permissionMode: "default" } },
+    { id: 2, kind: "edit", by: "f", reason: "r", status: "pending", created: 1, target: "x", prompt: "LEGACY-PROMPT new instructions" },
+  ] };
+  const { startOffice } = await import("./office-harness.mjs");
+  const off = await startOffice({ employees: { f: "founder: true\n", x: "" }, files: { "data/hr.json": JSON.stringify(legacy) } });
+  try {
+    const { home, get, post } = off;
+    const a1 = await post("/org/proposals/1/approve", {});
+    assert.equal(a1.status, 200);
+    assert.doesNotMatch(String((await a1.json()).result ?? ""), /failed/);
+    assert.ok((await get("/employees")).some((e) => e.name === "Old Hire"));
+    assert.equal((await post("/org/proposals/2/approve", {})).status, 200);
+    assert.match(fs.readFileSync(path.join(home, "employees", "x", "agent.md"), "utf8"), /LEGACY-PROMPT/);
+  } catch (e) { console.error(off.log().slice(-3000)); throw e; }
+  finally { await off.stop(); }
+}
+console.log("org legacy ok");
 
 // ---- install: an office with no employees starts with the founder and its weekly review ----
 {
@@ -404,6 +447,9 @@ console.log("org founder office ok");
   const seed = path.resolve(import.meta.dirname, "seed-founder.mjs");
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "po-seed-"));
   const run = () => execFileSync(process.execPath, [seed], { env: { ...process.env, PIXEL_OFFICE_HOME: home }, encoding: "utf8" });
+  // an office that already started once has employees/_template/agent.md: that is not an employee
+  fs.mkdirSync(path.join(home, "employees", "_template"), { recursive: true });
+  fs.writeFileSync(path.join(home, "employees", "_template", "agent.md"), "---\nname: template\n---\n");
   run();
   const md = fs.readFileSync(path.join(home, "employees", "founder", "agent.md"), "utf8");
   assert.match(md, /founder: true/);

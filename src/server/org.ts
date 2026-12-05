@@ -46,7 +46,7 @@ const PERMS = ["default", "plan", "acceptEdits"] as const;
 const str = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
 const oneLine = (v: unknown) => typeof v === "string" && /[\r\n\u2028\u2029]/.test(v);
 
-type Ctx = { employeeIds: string[]; headcount: number; max: number; pending: Proposal[]; founderId?: string; capabilities: Capability[] };
+type Ctx = { employeeIds: string[]; headcount: number; max: number; pending: Proposal[]; founderId?: string; capabilities: Capability[]; knownModel?: (m: string) => boolean };
 type Err = { ok: false; error: string };
 
 // Capability ids: each one in the catalogue and available now (Ahmed sees them by title on the card).
@@ -100,6 +100,7 @@ export function validateProposal(p: unknown, ctx: Ctx): { ok: true; value: Omit<
     if (ctx.headcount + pendingHires.length >= ctx.max) return { ok: false, error: `the team is at its cap of ${ctx.max} employees (pending hires count)` };
     if (pendingHires.some((q) => q.hire?.role.toLowerCase() === spec.role.toLowerCase())) return { ok: false, error: `a hire for "${spec.role}" is already waiting for a decision` };
     const model = str(h.model, 120), fallbackModel = str(h.fallbackModel, 120);
+    for (const m of [model, fallbackModel]) if (m && ctx.knownModel && !ctx.knownModel(m)) return { ok: false, error: `unknown model: ${m}` };
     return { ok: true, value: { kind, by, reason, ...group, hire: { ...spec, permissionMode: mode as HireSpec["permissionMode"], capabilities, schedules, ...(model ? { model } : {}), ...(fallbackModel ? { fallbackModel } : {}) } } };
   }
   const target = str(x.target, 60);
@@ -111,6 +112,7 @@ export function validateProposal(p: unknown, ctx: Ctx): { ok: true; value: Omit<
     for (const k of ["role", "department", "model", "fallbackModel"]) if (oneLine(c[k])) return { ok: false, error: `change.${k} must be one line` };
     const change: Change = {};
     for (const [k, max] of [["role", 80], ["department", 40], ["prompt", 20000], ["model", 120], ["fallbackModel", 120]] as const) { const v = str(c[k], max); if (v) change[k] = v; }
+    for (const m of [change.model, change.fallbackModel]) if (m && ctx.knownModel && !ctx.knownModel(m)) return { ok: false, error: `unknown model: ${m}` };
     if (c.capabilities !== undefined) { const caps = checkCaps(c.capabilities, ctx.capabilities); if (isErr(caps)) return caps; change.capabilities = caps; }
     if (c.schedules !== undefined) { const sc = checkSchedules(c.schedules); if (isErr(sc)) return sc; change.schedules = sc; }
     if (!Object.keys(change).length) return { ok: false, error: "an edit needs at least one change" };

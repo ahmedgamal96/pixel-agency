@@ -6,7 +6,7 @@ import path from "node:path";
 
 const home = process.env.PIXEL_OFFICE_HOME || path.join(os.homedir(), ".pixel-office");
 const employees = path.join(home, "employees");
-const hasAnyone = fs.existsSync(employees) && fs.readdirSync(employees).some((d) => fs.existsSync(path.join(employees, d, "agent.md")));
+const hasAnyone = fs.existsSync(employees) && fs.readdirSync(employees).some((d) => !/^[_.]/.test(d) && fs.existsSync(path.join(employees, d, "agent.md")));
 if (hasAnyone) process.exit(0);
 
 const template = path.resolve(import.meta.dirname, "..", "templates", "agency", "founder");

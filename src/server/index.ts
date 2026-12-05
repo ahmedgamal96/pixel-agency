@@ -240,7 +240,15 @@ const orgFile = (o: OfficeRt) => path.join(o.store.dir, "org.json");
 const okDoc = (d: unknown) => !!d && typeof (d as OrgDoc).next === "number" && Array.isArray((d as OrgDoc).proposals);
 const loadOrg = (o: OfficeRt): OrgDoc => fs.existsSync(orgFile(o)) || !fs.existsSync(path.join(o.store.dir, "hr.json"))
   ? readJsonSafe<OrgDoc>(orgFile(o), () => ({ next: 1, proposals: [] }), { validate: okDoc, label: "org" })
-  : readJsonSafe<OrgDoc>(path.join(o.store.dir, "hr.json"), () => ({ next: 1, proposals: [] }), { validate: okDoc, label: "hr" });
+  : upgradeHr(readJsonSafe<OrgDoc>(path.join(o.store.dir, "hr.json"), () => ({ next: 1, proposals: [] }), { validate: okDoc, label: "hr" }));
+// Phase 2 proposals: a hire had no tools or schedules, an edit carried its new instructions as `prompt`.
+function upgradeHr(doc: OrgDoc): OrgDoc {
+  for (const p of doc.proposals as Array<Proposal & { prompt?: string }>) {
+    if (p.hire) { p.hire.capabilities ??= []; p.hire.schedules ??= []; }
+    if (p.kind === "edit" && !p.change && typeof p.prompt === "string") { p.change = { prompt: p.prompt }; delete p.prompt; }
+  }
+  return doc;
+}
 const saveOrg = (o: OfficeRt, doc: OrgDoc) => writeJsonAtomicSync(orgFile(o), doc);
 // The park note is in the office's language: it is told by the text before its first placeholder.
 const isParkNote = (text: string) => { const head = t("server.fallback.waiting", { time: "\u0000" }).split("\u0000")[0].trim(); return !!head && text.includes(head); };
@@ -251,7 +259,7 @@ const capabilitiesNow = () => listCapabilities({
 const founderOf = (o: OfficeRt) => [...o.employees.values()].find((e) => e.cfg.founder);
 const orgCtx = (o: OfficeRt, pending: Proposal[]) => ({
   employeeIds: [...o.employees.keys()], headcount: o.employees.size, max: settings.maxEmployees, pending,
-  founderId: founderOf(o)?.cfg.id, capabilities: capabilitiesNow(),
+  founderId: founderOf(o)?.cfg.id, capabilities: capabilitiesNow(), knownModel: (m: string) => !!pickModel(m),
 });
 // One or more proposals from the founder. A team is checked as a whole (each hire counts the ones before it) and stored as one group,
 // or not at all.
@@ -287,11 +295,18 @@ async function approveProposal(o: OfficeRt, id: number): Promise<{ ok: true; p: 
   p.status = "approved";
   p.decided = Date.now();
   saveOrg(o, doc);
-  try { p.result = await applyProposal(o, p, target); }
+  try { p.result = await applyProposal(o, { ...p, ...again.value }, target); } // the checked copy: every field complete
   catch (err) { p.result = `failed: ${(err as Error).message}`; console.error(`[org] proposal #${p.id}: ${(err as Error).message}`); }
   saveOrg(o, { ...loadOrg(o), proposals: loadOrg(o).proposals.map((x) => (x.id === p.id ? p : x)) });
   decided(o, p, target?.cfg.name);
   return { ok: true, p };
+}
+// A rejection with a note: the founder gets it as a task, to send a revised proposal (or drop it).
+function noteToFounder(o: OfficeRt, list: Proposal[], note?: string) {
+  const f = founderOf(o);
+  if (!f || !note || !list.length) return;
+  const k = o.board.addTask(f.cfg.id, t("server.org.rejectedTask", { ids: list.map((p) => `#${p.id}`).join(", ") }), t("server.org.rejectedTaskDetail", { note, ids: list.map((p) => `#${p.id}`).join(", ") }), "user", false);
+  launch(o, k);
 }
 function decided(o: OfficeRt, p: Proposal, targetName?: string) {
   logEvent(o, { kind: "org_decided", emp: p.target, empName: p.hire?.name ?? targetName, by: "user", data: { id: p.id, proposal: p.kind, status: p.status } });
@@ -688,9 +703,11 @@ app.use(guard.middleware);
 app.use(express.json({ limit: "1mb" }));
 app.use(express.static(path.join(PKG_ROOT, "web")));
 
+// What an employee can use now, as capability ids: Chrome and the integrations set on it (by the founder or by hand).
+const toolsOf = (cfg: EmployeeConfig) => [...(cfg.chrome ? ["chrome"] : []), ...(cfg.integrations ?? []).map((i) => `integration:${i}`)];
 function publicInfo(e: Employee) {
   const { id, name, role, color, look, officeId } = e.cfg;
-  return { id, office: officeId, name, role, color, look, engine: e.engine, status: e.status, cost: e.cost, context: e.context, task: e.currentTask ?? null, model: e.model ?? e.cfg.model ?? null, sickUntil: e.sickUntil || undefined, manager: !!e.cfg.manager, founder: !!e.cfg.founder, department: e.cfg.department ?? null, capabilities: e.cfg.capabilities ?? [], queued: e.queue.length, compacting: e.isCompacting,
+  return { id, office: officeId, name, role, color, look, engine: e.engine, status: e.status, cost: e.cost, context: e.context, task: e.currentTask ?? null, model: e.model ?? e.cfg.model ?? null, sickUntil: e.sickUntil || undefined, manager: !!e.cfg.manager, founder: !!e.cfg.founder, department: e.cfg.department ?? null, capabilities: toolsOf(e.cfg), queued: e.queue.length, compacting: e.isCompacting,
     pendingAsks: e.pendingAsks, unread: unreadOf(e) };
 }
 // Answers of an employee the boss has not seen yet; kept in the office state so a reload does not forget them.
@@ -1353,7 +1370,8 @@ r.put("/employees/:id/chrome", (req: OReq, res) => {
   const e = empOf(req);
   if (!e) return res.status(404).json({ error: t("server.notFound") });
   const on = req.body?.on === true;
-  const cfg: EmployeeConfig = { ...e.cfg, chrome: on || undefined };
+  const cfg0: EmployeeConfig = { ...e.cfg, chrome: on || undefined };
+  const cfg: EmployeeConfig = { ...cfg0, capabilities: toolsOf(cfg0).length ? toolsOf(cfg0) : undefined }; // kept in step with the tools
   writeAgentFile(cfg);
   e.setConfigQuietly(cfg);
   res.json({ ok: true, on, applies: e.busy ? "next" : "now" });
@@ -1425,7 +1443,8 @@ r.put("/employees/:id/integrations", (req: OReq, res) => {
   const e = empOf(req);
   if (!e) return res.status(404).json({ error: t("server.notFound") });
   const ids = Array.isArray(req.body?.ids) ? [...new Set((req.body.ids as unknown[]).map((x) => String(x)).filter((x) => entryOf(x)))] : [];
-  const cfg: EmployeeConfig = { ...e.cfg, integrations: ids.length ? ids : undefined };
+  const cfg0: EmployeeConfig = { ...e.cfg, integrations: ids.length ? ids : undefined };
+  const cfg: EmployeeConfig = { ...cfg0, capabilities: toolsOf(cfg0).length ? toolsOf(cfg0) : undefined }; // kept in step with the tools
   writeAgentFile(cfg);
   e.setConfigQuietly(cfg);
   res.json({ ok: true, ids, applies: e.busy ? "next" : "now" });
@@ -1486,6 +1505,7 @@ r.post("/org/proposals/:id/reject", (req: OReq, res) => {
   p.result = clean(req.body?.note, 2000) || undefined;
   saveOrg(o, doc);
   decided(o, p, p.target ? o.employees.get(p.target)?.cfg.name : undefined);
+  noteToFounder(o, [p], p.result);
   res.json(p);
 });
 // A team: its pending proposals in id order, each checked again; one refused (the cap, a capability gone) stops only itself.
@@ -1508,6 +1528,7 @@ r.post("/org/groups/:group/reject", (req: OReq, res) => {
   for (const p of list) { p.status = "rejected"; p.decided = Date.now(); p.result = note; }
   saveOrg(o, doc);
   for (const p of list) decided(o, p);
+  noteToFounder(o, list, note);
   res.json({ rejected: list.map((p) => p.id) });
 });
 // What the founder may give an employee (the bot shows them by title on its cards).
