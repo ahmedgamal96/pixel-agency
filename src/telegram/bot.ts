@@ -8,10 +8,11 @@ import type { Quota } from "../server/quota.js";
 import { officeClient, telegramClient, type OfficeClient, type TelegramClient } from "./api.js";
 import type { Proposal } from "../server/org.js";
 import type { Capability } from "../server/capabilities.js";
-import { type Button, type Member, ALREADY_CLOSED, APPROVED, REJECTED, actionCard, actionOutcome, eveningReport, morningReport, parseCallback, problemCard, proposalCard, reviewCard, teamCard } from "./format.js";
+import { type Button, type Member, ALREADY_CLOSED, APPROVED, REJECTED, actionCard, actionOutcome, eveningReport, morningReport, parseCallback, problemCard, proposalCard, reviewCard, statusReport, taskDetail, taskLine, teamCard } from "./format.js";
 import type { Action } from "../server/approvals.js";
 import { UNCONFIRMED_DELIVERY } from "../server/approvals.js";
 import { readJsonSafe, writeJsonAtomicSync } from "../server/fsutil.js";
+import { HR_CAPABILITY } from "../server/capabilities.js";
 
 // The Telegram bot: Ahmed follows the office and approves work from his phone. A separate process that talks to the office
 // only through its local REST API. It answers one chat (TELEGRAM_CHAT_ID); everything else is ignored without a word.
@@ -30,6 +31,7 @@ export interface BotState {
   awaitingNote?: number; // after "send back": the next text is the note for this task
   awaitingTeamNote?: number; // after "reject all" on a team: the next text is the note to the founder
   awaitingActionNote?: number; // after "send back" on a request: the next text is the note to the employee
+  chatEmployee?: string; // ordinary messages go to this employee until /endchat
   actionCards?: Map<string, number>; // request ref → the message id of its card (results reply to it)
   actionPreviews?: Map<string, { photos: boolean; parts: number }>;
   actionsSeen?: Set<string>; // what the watcher already sent: "card:<id>" and "<id>:<status>:<tries>"
@@ -42,12 +44,35 @@ type Update = { update_id: number; message?: any; callback_query?: any };
 
 const HELP = [
   "الأوامر:",
-  "/task <id الموظف> <العنوان> — مهمة جديدة تبدأ على طول وتستنى موافقتك",
-  "/status — تقرير دلوقتي",
+  "/status — حالة المكتب والمهام",
+  "/employees — الفريق وأرقام الموظفين",
+  "/chat <id الموظف> [رسالة] — افتح شات مباشر مع موظف",
+  "/endchat — اقفل وضع الشات المباشر",
+  "/tasks [open|done] — آخر المهام، أو فلتر مفتوحة/خلصت",
+  "/task <رقم المهمة> — التفاصيل وأزرار التشغيل والمراجعة",
+  "/task <id الموظف> <العنوان> | <التفاصيل> — أضف وابدأ مهمة",
+  "/assign <رقم المهمة> <id الموظف> — غيّر صاحب المهمة",
+  "/hire <الدور والمطلوب منه> — ابعت طلب توظيف لمسؤول التوظيف",
+  "/approvals — التعيينات والمهام والإجراءات المستنية موافقتك",
   "/goal <الهدف> — هدف الشركة الجديد (المؤسِّس بيبني الفريق عليه)",
   "/goal — الهدف الحالي",
   "/help — الرسالة دي",
 ].join("\n");
+
+const launchLabel = (launch: "started" | "queued" | "waiting") => ({ started: "بدأت", queued: "دخلت طابور الموظف", waiting: "هتبدأ بعد ما المهام اللي بتعتمد عليها تخلص" }[launch]);
+
+async function chatWith(deps: Deps, employee: Member, message: string, replyTo?: number) {
+  try {
+    const result = await deps.office.chat(employee.id, message);
+    const issue = result.issue === "busy" ? "مشغول بمهمة أو محادثة دلوقتي. جرّب تاني لما يفضى."
+      : result.issue === "approval" ? "مستني إذن أو إجابة من واجهة المكتب. افتح شات الموظف من المكتب وراجع الطلب."
+      : result.issue === "unanswered" ? "لسه مفيش رد مؤكد. راجع شات الموظف في المكتب." : undefined;
+    const title = `💬 ${employee.name}${result.model ? ` · ${result.model}` : ""}`;
+    for (const part of (issue ?? result.reply).match(/[\s\S]{1,1800}/gu) ?? []) await deps.tg.send(`${title}\n\n${part}`, undefined, replyTo);
+  } catch {
+    await deps.tg.send(`مقدرتش أجيب رد ${employee.name} من المكتب. جرّب /status.`, undefined, replyTo);
+  }
+}
 
 export async function handleUpdate(update: Update, deps: Deps): Promise<void> {
   const cq = update.callback_query;
@@ -74,7 +99,7 @@ export async function handleUpdate(update: Update, deps: Deps): Promise<void> {
     const g = state.awaitingTeamNote;
     state.awaitingTeamNote = undefined;
     try { await deps.office.rejectGroup(g, text); } catch { await deps.tg.send(ALREADY_CLOSED); return; } // decided meanwhile
-    await deps.tg.send(`${REJECTED}: الفريق المقترح كله، والمؤسِّس هيوصله تعليقك.`);
+    await deps.tg.send(`${REJECTED}: الفريق المقترح كله، وصاحب الاقتراح هيوصله تعليقك.`);
     return;
   }
   if (!text.startsWith("/") && state.awaitingNote !== undefined) {
@@ -89,17 +114,86 @@ export async function handleUpdate(update: Update, deps: Deps): Promise<void> {
   }
   if (text.startsWith("/")) state.awaitingNote = state.awaitingTeamNote = state.awaitingActionNote = undefined; // a command ends a pending note
   const [cmd, ...rest] = text.split(/\s+/);
+  if (cmd === "/endchat") {
+    state.chatEmployee = undefined;
+    await deps.tg.send("الشات المباشر اتقفل. استخدم /chat لما تحب تكلّم موظف تاني.");
+    return;
+  }
+  if (cmd === "/chat" || (!text.startsWith("/") && state.chatEmployee)) {
+    const selected = cmd === "/chat" ? rest[0] : state.chatEmployee;
+    const employees = await deps.office.employees();
+    const employee = employees.find(e => e.id === selected);
+    if (!employee) { await deps.tg.send("اختار موظف من /employees، واكتب /chat <id الموظف> [رسالة]."); return; }
+    const followup = cmd !== "/chat";
+    state.chatEmployee = employee.id;
+    const message = followup ? text : text.slice(cmd.length).trimStart().slice(employee.id.length).trimStart();
+    if (!message) { await deps.tg.send(`الشات مع ${employee.name} مفتوح. ابعت رسالتك هنا، أو استخدم /endchat.`); return; }
+    // The model can take a while. Keep polling so task and approval commands still work during a chat turn.
+    void chatWith(deps, employee, message, Number(update.message?.message_id) || undefined).catch(() => console.error("[bot] could not deliver chat response"));
+    return;
+  }
+  if (cmd === "/employees") {
+    const people = await deps.office.employees();
+    await deps.tg.send(people.length ? ["👥 فريق المكتب", ...people.map(e => `• ${e.name} — ${e.role ?? ""} (${e.id})${e.manager ? " · مدير المكتب" : ""}${e.model ? ` · ${e.model}` : ""}`)].join("\n") : "لسه مفيش موظفين.");
+    return;
+  }
+  if (cmd === "/tasks") {
+    const [filter] = rest;
+    if (filter && !["open", "done"].includes(filter)) { await deps.tg.send("اكتب /tasks أو /tasks open أو /tasks done."); return; }
+    const [board, employees] = await Promise.all([deps.office.board(), deps.office.employees()]);
+    const tasks = board.tasks.filter(k => !filter || (filter === "done" ? k.status === "done" : k.status !== "done"));
+    const lines = tasks.sort((a, b) => b.updated - a.updated || b.id - a.id).slice(0, 15).map(k => taskLine(k, employees));
+    await deps.tg.send([`📋 المهام (${lines.length} من ${tasks.length})`, ...lines, "", "التفاصيل والأزرار: /task <رقم المهمة>"].join("\n"));
+    return;
+  }
   if (cmd === "/task") {
+    if (rest.length === 1 && /^\d+$/.test(rest[0])) {
+      const [board, employees] = await Promise.all([deps.office.board(), deps.office.employees()]);
+      const task = board.tasks.find(k => k.id === Number(rest[0]));
+      if (!task) { await deps.tg.send("مش لاقي المهمة دي."); return; }
+      const card = taskDetail(task, employees);
+      await deps.tg.send(card.text, card.buttons);
+      return;
+    }
     const [owner, ...words] = rest;
-    const title = words.join(" ").trim();
+    const [subject, ...details] = words.join(" ").split("|");
+    const title = subject.trim(), detail = details.join("|").trim();
     const employees = await deps.office.employees();
     if (!owner || !title || !employees.some((e) => e.id === owner)) {
       await deps.tg.send(`اكتبها كده: /task <id الموظف> <العنوان>\nالموظفين: ${employees.map((e) => `${e.id} (${e.name})`).join("، ")}`);
       return;
     }
-    const k = await deps.office.addTask({ owner, title, review: true });
-    await deps.office.startTask(k.id);
-    await deps.tg.send(`🆕 #${k.id} «${title}» راحت لـ ${employees.find((e) => e.id === owner)!.name} وبدأت.`);
+    const k = await deps.office.addTask({ owner, title, review: true, ...(detail ? { detail } : {}) });
+    const started = await deps.office.startTask(k.id);
+    await deps.tg.send(`🆕 #${k.id} «${k.title || title}» راحت لـ ${employees.find((e) => e.id === owner)!.name} و${launchLabel(started.launch)}.`);
+    return;
+  }
+  if (cmd === "/assign") {
+    const [id, owner] = rest;
+    if (!id || !/^\d+$/.test(id) || !owner) { await deps.tg.send("اكتب /assign <رقم المهمة> <id الموظف>."); return; }
+    try { await deps.office.updateTask(Number(id), { owner }); }
+    catch (err) { await deps.tg.send(`التكليف متغيرش. ${errorText(err)}`); return; }
+    await deps.tg.send(`المهمة #${id} اتنقلت لـ ${owner}.`);
+    return;
+  }
+  if (cmd === "/hire") {
+    const request = text.slice(cmd.length).trim();
+    if (!request) { await deps.tg.send("اكتب /hire <الدور والمطلوب منه>."); return; }
+    const employees = await deps.office.employees();
+    const hr = employees.find(e => e.capabilities?.includes(HR_CAPABILITY)) ?? employees.find(e => e.founder);
+    if (!hr) { await deps.tg.send("لسه مفيش مسؤول توظيف أو مؤسّس في المكتب."); return; }
+    const task = await deps.office.addTask({ owner: hr.id, title: "راجع طلب تعيين من Telegram", detail: `أحمد طلب الدور ده:\n${request}\nراجع الفريق والمهام. لو مطلوب تعيين، اكتب الدور والتعليمات والأدوات اللازمة في اقتراح توظيف لموافقة أحمد.`, review: false });
+    const started = await deps.office.startTask(task.id);
+    await deps.tg.send(`طلب التوظيف راح لـ ${hr.name} في مهمة #${task.id} و${launchLabel(started.launch)}.`);
+    return;
+  }
+  if (cmd === "/approvals") {
+    const [board, proposals, actions, employees, caps] = await Promise.all([deps.office.board(), deps.office.proposals("pending"), deps.office.actions("pending"), deps.office.employees(), deps.office.capabilities()]);
+    const tasks = board.tasks.filter(k => k.status === "review");
+    const lines = actions.slice(0, 10).map(a => `• إجراء #${a.id} — ${a.summary}`);
+    await deps.tg.send([`مستني موافقتك: ${tasks.length} مهام، ${proposals.length} اقتراحات فريق، ${actions.length} إجراءات.`, ...lines, ...(actions.length ? ["تلاقي التفاصيل والأزرار في كروت الإجراءات."] : [])].join("\n"));
+    for (const k of tasks.slice(0, 5)) { const c = taskDetail(k, employees); await deps.tg.send(c.text, c.buttons); }
+    for (const c of newProposalCards(new Set(), proposals, employees, caps).slice(0, 8)) await deps.tg.send(c.text, c.buttons);
     return;
   }
   if (cmd === "/goal") {
@@ -115,7 +209,7 @@ export async function handleUpdate(update: Update, deps: Deps): Promise<void> {
   }
   if (cmd === "/status") {
     const [board, quota, employees] = await Promise.all([deps.office.board(), deps.office.quota(), deps.office.employees()]);
-    await deps.tg.send(morningReport(board, quota, employees));
+    await deps.tg.send(statusReport(board, quota, employees));
     return;
   }
   await deps.tg.send(HELP);
@@ -128,6 +222,19 @@ async function onButton(cq: any, deps: Deps, state: NonNullable<Deps["state"]>) 
   if (p.act === "ga" || p.act === "gr") return onTeamButton(cq, p.act, p.id, deps, state);
   if (p.act === "xa" || p.act === "xr" || p.act === "xs") return onActionButton(cq, p.act, p.id, p.ref, deps, state);
   const k = (await deps.office.board()).tasks.find((x) => x.id === p.id);
+  if (p.act === "ts" || p.act === "tx") {
+    if (!k || (p.act === "ts" ? !["todo", "blocked"].includes(k.status) : k.status !== "doing")) { await deps.tg.answer(cq.id, "حالة المهمة اتغيرت. افتح تفاصيلها تاني."); return; }
+    try {
+      if (p.act === "ts") {
+        const start = await deps.office.startTask(k.id);
+        await deps.tg.answer(cq.id, launchLabel(start.launch));
+      } else {
+        const stopped = await deps.office.stopTask(k.id);
+        await deps.tg.answer(cq.id, stopped.status === "todo" ? "المهمة اتوقفت ورجعت لقائمة الانتظار." : "حالة المهمة اتغيرت قبل الوقف.");
+      }
+    } catch (err) { await deps.tg.answer(cq.id, errorText(err).slice(0, 180)); }
+    return;
+  }
   if (!k || k.status !== "review") { await deps.tg.answer(cq.id, ALREADY_CLOSED); return; } // Review Focus 5
   const msgId = Number(cq.message?.message_id);
   if (p.act === "ap") {
@@ -230,7 +337,7 @@ async function onTeamButton(cq: any, act: "ga" | "gr", group: number, deps: Deps
   if (act === "gr") {
     state.awaitingTeamNote = group;
     await deps.tg.answer(cq.id);
-    await deps.tg.send("✏️ ابعت للمؤسِّس في رسالة ليه رفضت الفريق (أو اللي عايزه يتغير).");
+    await deps.tg.send("✏️ ابعت لصاحب الاقتراح في رسالة ليه رفضت الفريق أو إيه اللي عايزه يتغير.");
     return;
   }
   const say = async (text: string) => { if (msgId) await deps.tg.edit(msgId, text); else await deps.tg.send(text); };
@@ -259,7 +366,7 @@ async function onProposalButton(cq: any, act: "oa" | "or", id: number, deps: Dep
     return;
   }
   await deps.tg.answer(cq.id);
-  if (msgId) await deps.tg.edit(msgId, `${act === "oa" ? APPROVED : REJECTED}: اقتراح المؤسِّس #${id} — ${what}`);
+  if (msgId) await deps.tg.edit(msgId, `${act === "oa" ? APPROVED : REJECTED}: ${p.delegated ? "اقتراح التوظيف" : "اقتراح المؤسِّس"} #${id} — ${what}`);
 }
 
 // Cards for founder proposals the bot has not shown yet (`seen` is updated). Pending ones found on start-up are shown too:

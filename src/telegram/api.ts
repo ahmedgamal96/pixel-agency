@@ -4,16 +4,19 @@ import type { Button, Member } from "./format.js";
 import type { Proposal } from "../server/org.js";
 import type { Capability } from "../server/capabilities.js";
 import type { Action } from "../server/approvals.js";
+import type { DirectChatResult } from "../server/employee.js";
 
 // Thin clients: the office's local REST API and the Telegram Bot HTTP API, both through the built-in fetch.
 
 export interface OfficeClient {
   employees(): Promise<Member[]>;
+  chat(employee: string, text: string): Promise<DirectChatResult>;
   board(): Promise<{ tasks: Task[] }>;
   quota(): Promise<Quota>;
-  addTask(b: { owner: string; title: string; review: boolean }): Promise<Task>;
-  startTask(id: number): Promise<unknown>;
-  updateTask(id: number, patch: { status?: string; note?: string }): Promise<unknown>;
+  addTask(b: { owner: string; title: string; detail?: string; review: boolean }): Promise<Task>;
+  startTask(id: number): Promise<{ launch: "started" | "queued" | "waiting" }>;
+  stopTask(id: number): Promise<{ status: Task["status"] }>;
+  updateTask(id: number, patch: { status?: string; note?: string; owner?: string }): Promise<unknown>;
   proposals(status?: Proposal["status"]): Promise<Proposal[]>;
   approveProposal(id: number): Promise<Proposal>;
   rejectProposal(id: number, note?: string): Promise<Proposal>;
@@ -47,16 +50,20 @@ export function officeClient(base: string, office?: string, approvalKey?: string
   const url = async (p: string) => `${base}/api/offices/${encodeURIComponent((await officeId()) ?? "")}${p}`;
   const approvalHeaders = approvalKey ? { authorization: `Bearer ${approvalKey}` } : undefined;
   const send = async <T>(method: string, p: string, body?: unknown) => {
-    const headers = { ...(body ? { "content-type": "application/json" } : {}), ...(p.startsWith("/actions") ? approvalHeaders : undefined) };
-    return json<T>(await fetch(await url(p), { method, headers, redirect: "error", body: body ? JSON.stringify(body) : undefined }));
+    const directChat = method === "POST" && /^\/employees\/[^/]+\/chat$/.test(p);
+    const decision = directChat || (method === "POST" && (p.startsWith("/org/") || /^\/board\/tasks\/\d+\/stop$/.test(p)));
+    const headers = { ...(body ? { "content-type": "application/json" } : {}), ...(p.startsWith("/actions") || decision ? approvalHeaders : undefined) };
+    return json<T>(await fetch(await url(p), { method, headers, redirect: "error", body: body ? JSON.stringify(body) : undefined, ...(directChat ? { signal: AbortSignal.timeout(125_000) } : {}) }));
   };
   return {
     employees: async () => (await send<Array<Member>>("GET", "/employees"))
-      .map((e) => ({ id: e.id, name: e.name, department: e.department ?? null, role: e.role, model: e.model ?? null, capabilities: e.capabilities ?? [] })),
+      .map((e) => ({ id: e.id, name: e.name, department: e.department ?? null, role: e.role, model: e.model ?? null, capabilities: e.capabilities ?? [], founder: e.founder, manager: e.manager, status: e.status })),
+    chat: (employee, text) => send("POST", `/employees/${encodeURIComponent(employee)}/chat`, { text }),
     board: () => send("GET", "/board"),
     quota: () => send("GET", "/quota"),
     addTask: (b) => send("POST", "/board/tasks", b),
     startTask: (tid) => send("POST", `/board/tasks/${tid}/start`),
+    stopTask: (tid) => send("POST", `/board/tasks/${tid}/stop`),
     updateTask: (tid, patch) => send("PUT", `/board/tasks/${tid}`, patch),
     proposals: (status) => send("GET", `/org/proposals${status ? `?status=${encodeURIComponent(status)}` : ""}`),
     approveProposal: (pid) => send("POST", `/org/proposals/${pid}/approve`, {}),

@@ -17,6 +17,7 @@ export type Change = Partial<Pick<HireSpec, "role" | "department" | "prompt" | "
 export interface Proposal {
   id: number; kind: ProposalKind; by: string; reason: string; status: "pending" | "approved" | "rejected";
   created: number; decided?: number; result?: string; group?: number; hire?: HireSpec; target?: string; change?: Change;
+  delegated?: true; // The office re-checks delegated authority when the owner decides.
 }
 
 const DAY = 86400e3;

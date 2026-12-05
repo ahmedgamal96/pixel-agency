@@ -45,7 +45,7 @@ process.stdin.resume(); process.stdin.on("end", () => {
   const office = (await (await fetch(`${api}/options`)).json()).offices[0].id;
   const O = `${api}/offices/${office}`;
   const approvalHeaders = { authorization: `Bearer ${approvalKey}` };
-  const req = (method) => (p, body) => fetch(O + p, { method, headers: { "content-type": "application/json", ...(p.startsWith("/actions") ? approvalHeaders : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const req = (method) => (p, body) => fetch(O + p, { method, headers: { "content-type": "application/json", ...(p.startsWith("/actions") || (method === "POST" && p.startsWith("/org/")) ? approvalHeaders : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
   const get = async (p) => (await req("GET")(p)).json();
   // a board task started for the employee gives it a turn, and so its office-tools address
   const urls = {};

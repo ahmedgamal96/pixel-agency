@@ -36,10 +36,12 @@ function fakes(tasks, props = [], acts = []) {
   const rec = (who, name, ret) => (...a) => { calls[who].push([name, ...a]); return Promise.resolve(typeof ret === "function" ? ret(...a) : ret); };
   const office = {
     employees: rec("office", "employees", employees),
+    chat: rec("office", "chat", { reply: "Employee reply", model: "gpt-5" }),
     board: rec("office", "board", () => ({ tasks })),
     quota: rec("office", "quota", quota),
     addTask: rec("office", "addTask", (b) => ({ id: 9, ...b, status: "todo" })),
-    startTask: rec("office", "startTask", {}),
+    startTask: rec("office", "startTask", { launch: "started" }),
+    stopTask: rec("office", "stopTask", { status: "todo" }),
     updateTask: rec("office", "updateTask", (id, p) => { const k = tasks.find((x) => x.id === id); if (k && p.status) k.status = p.status; return k; }),
     proposals: rec("office", "proposals", (st) => props.filter((x) => !st || x.status === st)),
     approveProposal: rec("office", "approveProposal", (id) => { const x = props.find((q) => q.id === id); x.status = "approved"; x.result = "mona"; return x; }),
@@ -61,6 +63,19 @@ function fakes(tasks, props = [], acts = []) {
 const cb = (data, chat = 42) => ({ update_id: 1, callback_query: { id: "cq1", data, from: { id: chat }, message: { message_id: 55, chat: { id: chat } } } });
 const msg = (text, chat = 42) => ({ update_id: 2, message: { message_id: 3, text, chat: { id: chat }, from: { id: chat } } });
 const named = (list, name) => list.filter((c) => c[0] === name);
+
+// The private bot keeps a direct conversation without creating a board task.
+{
+  const { calls, deps } = fakes([]);
+  await handleUpdate(msg("/chat sara Hi Sara"), deps);
+  await handleUpdate(msg("Follow-up"), deps);
+  await handleUpdate(msg("/endchat"), deps);
+  await handleUpdate(msg("Text after leaving"), deps);
+  await handleUpdate(msg("/chat sara Wrong chat", 999), deps);
+  assert.deepEqual(named(calls.office, "chat"), [["chat", "sara", "Hi Sara"], ["chat", "sara", "Follow-up"]]);
+  assert.equal(named(calls.office, "addTask").length, 0);
+  assert.ok(named(calls.tg, "send").some((c) => c[1].includes("Employee reply") && c[3] === 3));
+}
 
 // Review Focus 4: another chat -> nothing at all
 {
@@ -110,6 +125,35 @@ const named = (list, name) => list.filter((c) => c[0] === name);
   assert.equal(named(f2.calls.office, "addTask").length, 0);
   const said = named(f2.calls.tg, "send").map((c) => c[1]).join("\n");
   assert.ok(said.includes("sara") && said.includes("omar"));
+}
+// Daily operations use the same board and staffing approval workflow as the office.
+{
+  const { calls, deps } = fakes([task(41, "sara", "done", "Finished brief"), task(42, "omar", "doing", "Running report"), task(43, "omar", "todo", "Waiting work")]);
+  deps.office.employees = async () => [...employees, { id: "hr", name: "HR", capabilities: ["org.hr"] }];
+  await handleUpdate(msg("/status"), deps);
+  assert.match(named(calls.tg, "send").at(-1)[1], /#41 Finished brief[\s\S]*الاستهلاك/);
+  await handleUpdate(msg("/employees"), deps);
+  assert.match(named(calls.tg, "send").at(-1)[1], /HR.*\(hr\)/);
+  await handleUpdate(msg("/tasks done"), deps);
+  assert.match(named(calls.tg, "send").at(-1)[1], /#41/);
+  assert.doesNotMatch(named(calls.tg, "send").at(-1)[1], /#42/);
+  await handleUpdate(msg("/task 42"), deps);
+  assert.equal(named(calls.tg, "send").at(-1)[2][0].data, "tx:42");
+  await handleUpdate(cb("tx:42"), deps);
+  assert.deepEqual(named(calls.office, "stopTask").at(-1), ["stopTask", 42]);
+  await handleUpdate(cb("ts:43"), deps);
+  assert.deepEqual(named(calls.office, "startTask").at(-1), ["startTask", 43]);
+  await handleUpdate(cb("ts:41"), deps);
+  assert.equal(named(calls.office, "startTask").length, 1, "a stale Start button cannot restart a completed task");
+  await handleUpdate(msg("/assign 43 sara"), deps);
+  assert.deepEqual(named(calls.office, "updateTask").at(-1), ["updateTask", 43, { owner: "sara" }]);
+  await handleUpdate(msg("/task sara Draft | Include the handoff"), deps);
+  assert.equal(named(calls.office, "addTask").at(-1)[1].detail, "Include the handoff");
+  await handleUpdate(msg("/hire محلل أداء"), deps);
+  assert.equal(named(calls.office, "addTask").at(-1)[1].owner, "hr");
+  assert.match(named(calls.office, "addTask").at(-1)[1].detail, /محلل أداء/);
+  await handleUpdate(msg("/approvals"), deps);
+  assert.match(named(calls.tg, "send").at(-1)[1], /مستني موافقتك/);
 }
 // send back, but the task was closed in the office meanwhile: the reply changes nothing
 {
