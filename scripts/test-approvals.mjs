@@ -59,4 +59,77 @@ const act = (id, extra = {}) => ({ id, by: "sara", capability: "test", kind: "te
   assert.equal(bad.tries, 1);
 }
 console.log("approvals model ok");
+
+// ---- the gate in a real office (fake codex; a test handler `test.echo` on capability `test`) ----
+{
+  const fs = (await import("node:fs")).default;
+  const { startOffice } = await import("./office-harness.mjs");
+  const off = await startOffice({
+    employees: { s: "capabilities: test\n", n: "" },
+    env: { PIXEL_OFFICE_TEST_HANDLERS: "1", PIXEL_OFFICE_TICK_MS: "300" },
+  });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const until = async (what, fn) => { for (let i = 0; i < 60; i++) { const v = await fn(); if (v) return v; await sleep(200); } throw new Error(`timed out: ${what}`); };
+  try {
+    const { home, get, post, call } = off;
+    const said = async (id, re) => (await get(`/employees/${id}/detail`)).recent.some((m) => m.role !== "user" && re.test(m.text));
+    // a holder asks → pending
+    const r1 = await call("s", "test_echo", { text: "hi" });
+    // the harness starts a "warm up" task to reach the tools; close them so the employees are free for office messages
+    await call("n", "list_my_requests", {});
+    for (const k of (await get("/board")).tasks) await off.put(`/board/tasks/${k.id}`, { status: "done" });
+    assert.equal(r1.isError, false, r1.text);
+    let pending = await get("/actions?status=pending");
+    assert.equal(pending.length, 1);
+    assert.deepEqual([pending[0].by, pending[0].kind, pending[0].capability], ["s", "test.echo", "test"]);
+    const id = pending[0].id;
+    // approve → runs once, the employee is told the result
+    assert.equal((await post(`/actions/${id}/approve`, {})).status, 200);
+    const done = await until("done", async () => (await get("/actions")).find((a) => a.id === id && a.status === "done"));
+    assert.equal(done.result.text, "echo hi (run 1)");
+    // Review Focus 1: approved again → already decided, not run again
+    assert.equal((await post(`/actions/${id}/approve`, {})).status, 409);
+    await sleep(700);
+    assert.equal((await get("/actions")).find((a) => a.id === id).result.text, "echo hi (run 1)");
+    await until("result told", () => said("s", /echo hi \(run 1\)/));
+    // Review Focus 5: no capability → refused, nothing stored
+    const before = (await get("/actions")).length;
+    const r2 = await call("n", "test_echo", { text: "nope" });
+    assert.equal(r2.isError, true);
+    assert.match(r2.text, /test/);
+    assert.equal((await get("/actions")).length, before);
+    // request_approval (anyone): approve → "go ahead"
+    const r3 = await call("n", "request_approval", { summary: "Post in the Facebook group", details: "the text..." });
+    assert.equal(r3.isError, false, r3.text);
+    const manual = (await get("/actions?status=pending")).find((a) => a.kind === "manual");
+    assert.equal(manual.by, "n");
+    assert.equal((await post(`/actions/${manual.id}/approve`, {})).status, 200);
+    await until("manual done", async () => (await get("/actions")).find((a) => a.id === manual.id).status === "done");
+    await until("go ahead told", () => said("n", /Post in the Facebook group/));
+    assert.match((await call("n", "list_my_requests", {})).text, /Post in the Facebook group/);
+    // send back → the note reaches the employee; reject → the note too
+    await call("n", "request_approval", { summary: "Second try", details: "x" });
+    const sb = (await get("/actions?status=pending")).find((a) => a.summary === "Second try");
+    assert.equal((await post(`/actions/${sb.id}/sendback`, { note: "SHORTER-PLEASE" })).status, 200);
+    assert.equal((await get("/actions")).find((a) => a.id === sb.id).status, "sent_back");
+    await until("send back note told", () => said("n", /SHORTER-PLEASE/));
+    assert.equal((await post(`/actions/${sb.id}/reject`, {})).status, 409, "decided once");
+    await call("n", "request_approval", { summary: "Third", details: "x" });
+    const rj = (await get("/actions?status=pending")).find((a) => a.summary === "Third");
+    assert.equal((await post(`/actions/${rj.id}/reject`, { note: "NOT-NOW" })).status, 200);
+    await until("reject note told", () => said("n", /NOT-NOW/));
+    // images: inside the employee's folder only; served by the office
+    fs.writeFileSync(path.join(home, "work", "s", "pic.png"), Buffer.from([137, 80, 78, 71, 1, 2, 3]));
+    assert.equal((await call("s", "request_approval", { summary: "With a picture", details: "x", images: ["pic.png"] })).isError, false);
+    const pic = (await get("/actions?status=pending")).find((a) => a.summary === "With a picture");
+    const img = await fetch(`${off.O}/actions/${pic.id}/image/0`);
+    assert.equal(img.status, 200);
+    assert.equal(Buffer.from(await img.arrayBuffer()).length, 7);
+    assert.equal((await fetch(`${off.O}/actions/${pic.id}/image/5`)).status, 404);
+    const outside = await call("s", "request_approval", { summary: "Sneaky", details: "x", images: ["../../config.json"] });
+    assert.equal(outside.isError, true, "a file outside the employee's folder is refused");
+  } catch (e) { console.error(off.log().slice(-3000)); throw e; }
+  finally { await off.stop(); }
+}
+console.log("approvals office ok");
 console.log("approvals ok");

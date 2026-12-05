@@ -17,7 +17,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { teamStats, validateProposal, type Proposal, type ScheduleSpec, type Change } from "./org.js";
 import { listCapabilities, applyCapabilities } from "./capabilities.js";
-import { officeToolDefs } from "./office-tools.js";
+import { officeToolDefs, type RequestIn } from "./office-tools.js";
+import { decide, due as dueActions, start as startAction, finish as finishAction, MAX_TRIES, type Action } from "./approvals.js";
 import { initSkills, skillCatalog, viewOfSkill, skillById, previewSkill, installSkill, uninstallSkill, installedIds } from "./skills.js";
 import { CATEGORIES, initIntegrations, listIntegrations, saveIntegration, checkIntegration, removeIntegration, entryOf, startOAuth, finishOAuth, addCustom, gateway, setOwnClient } from "./integrations.js";
 import { CLAUDE_MODELS, PROVIDERS, activeModels, isActiveModel, initProviders, providersReady, providerStatuses, updateProvider, installProvider, loginProvider, refreshProvider, canInstall, canLogin, type ProviderId } from "./providers.js";
@@ -231,6 +232,8 @@ const colleaguesOf = (o: OfficeRt) => ({
   proposals: (status?: Proposal["status"]) => loadOrg(o).proposals.filter((x) => !status || x.status === status),
   goal: () => readGoal(o),
   capabilities: () => capabilitiesNow(),
+  request: (self: Employee, r: RequestIn) => request(o, self, r),
+  myRequests: (self: Employee, status?: Action["status"]) => loadActions(o).actions.filter((a) => a.by === self.cfg.id && (!status || a.status === status)),
   stats: (days: number) => teamStats(o.board.tasks, [...o.employees.values()].map((e) => ({ id: e.cfg.id, name: e.cfg.name, department: e.cfg.department, lastActivity: e.lastActivity })), Date.now(), days, isParkNote),
 });
 
@@ -344,6 +347,133 @@ function setSchedulesOf(o: OfficeRt, owner: string, list: ScheduleSpec[], prefix
 async function appointManager(o: OfficeRt, e: Employee) {
   for (const other of o.employees.values()) if (other !== e && other.cfg.manager) await saveEmployee(o, other, { ...other.cfg, manager: false });
   if (!e.cfg.manager) await saveEmployee(o, e, { ...e.cfg, manager: true });
+}
+
+// ---- the approval gate: requests in actions.json per office; Ahmed decides; approved ones run through a handler ----
+export interface Handler {
+  capability: string;
+  retry: boolean;
+  // a reason this request must not run now (e.g. the customer wrote again): the request ends failed with it, no retry
+  precheck?(payload: unknown, o: OfficeRt, a: Action): string | undefined;
+  run(payload: unknown, o: OfficeRt, a: Action, save: (progress: Record<string, unknown>) => void): Promise<{ text: string; links: string[] }>;
+}
+const handlers = new Map<string, Handler>();
+export function registerHandler(kind: string, h: Handler) { handlers.set(kind, h); }
+if (process.env.PIXEL_OFFICE_TEST_HANDLERS === "1") {
+  let runs = 0;
+  registerHandler("test.echo", { capability: "test", retry: false, run: async (p) => ({ text: `echo ${(p as { text: string }).text} (run ${++runs})`, links: [] }) });
+}
+interface ActionsDoc { next: number; actions: Action[] }
+const actionsFile = (o: OfficeRt) => path.join(o.store.dir, "actions.json");
+const loadActions = (o: OfficeRt): ActionsDoc => readJsonSafe<ActionsDoc>(actionsFile(o), () => ({ next: 1, actions: [] }),
+  { validate: (d) => !!d && typeof (d as ActionsDoc).next === "number" && Array.isArray((d as ActionsDoc).actions), label: "actions" });
+function saveActions(o: OfficeRt, doc: ActionsDoc) {
+  writeJsonAtomicSync(actionsFile(o), doc);
+  broadcast({ type: "actions", office: o.def.id, actions: doc.actions.slice(-100) });
+}
+function updateAction(o: OfficeRt, id: number, fn: (a: Action) => Action): Action | undefined {
+  const doc = loadActions(o);
+  const i = doc.actions.findIndex((x) => x.id === id);
+  if (i < 0) return undefined;
+  doc.actions[i] = fn(doc.actions[i]);
+  saveActions(o, doc);
+  return doc.actions[i];
+}
+// A file an employee may show with a request: inside its working folder (or the office data folder), and there.
+function imageOf(o: OfficeRt, e: Employee | undefined, file: string): string | undefined {
+  const roots = [e?.cfg.cwd, o.store.dir].filter((x): x is string => !!x).map((r) => path.resolve(r));
+  const abs = path.resolve(e?.cfg.cwd ?? o.store.dir, file);
+  let real: string;
+  try { real = fs.realpathSync(abs); } catch { return undefined; }
+  return roots.some((r) => { try { const rr = fs.realpathSync(r); return real === rr || real.startsWith(rr + path.sep); } catch { return false; } }) && fs.statSync(real).isFile() ? real : undefined;
+}
+function request(o: OfficeRt, self: Employee, r: RequestIn): { ok: true; id: number } | { ok: false; error: string } {
+  if (r.kind !== "manual") {
+    const h = handlers.get(r.kind);
+    if (!h || h.capability !== r.capability) return { ok: false, error: t("server.actions.unknownKind", { kind: r.kind }) };
+    if (!self.cfg.capabilities?.includes(r.capability)) return { ok: false, error: t("server.actions.noCapability", { capability: r.capability }) }; // Review Focus 5
+  }
+  const images: string[] = [];
+  for (const f of r.preview.images.slice(0, 10)) {
+    const real = imageOf(o, self, f);
+    if (!real) return { ok: false, error: t("server.actions.badImage", { file: f }) };
+    images.push(real);
+  }
+  const summary = clean(r.summary, 300).replace(/\s+/g, " ");
+  if (!summary) return { ok: false, error: "a summary is required" };
+  const doc = loadActions(o);
+  const a: Action = { id: doc.next, by: self.cfg.id, capability: r.capability, kind: r.kind, summary, preview: { text: clean(r.preview.text, 20000), images }, payload: r.payload,
+    ...(r.at !== undefined ? { at: r.at } : {}), status: "pending", created: Date.now(), tries: 0 };
+  saveActions(o, { next: doc.next + 1, actions: [...doc.actions, a] });
+  logEvent(o, { kind: "action_requested", emp: self.cfg.id, empName: self.cfg.name, by: self.cfg.id, data: { id: a.id, action: a.kind } });
+  return { ok: true, id: a.id };
+}
+// Tell the employee what became of its request (when it is free: never in the middle of a turn).
+function reportBack(o: OfficeRt, a: Action) {
+  const e = o.employees.get(a.by);
+  if (!e) return;
+  const v = { id: a.id, summary: a.summary };
+  const note = a.note ? t("server.actions.notePrefix", { note: a.note }) : "";
+  const msg = a.status === "done" ? (a.kind === "manual" ? t("server.actions.approvedManual", v) : t("server.actions.done", { ...v, result: [a.result?.text, ...(a.result?.links ?? [])].filter(Boolean).join(" ") }))
+    : a.status === "failed" ? t("server.actions.failed", { ...v, error: a.error ?? "" })
+    : a.status === "rejected" ? t("server.actions.rejected", { ...v, note })
+    : a.status === "sent_back" ? t("server.actions.sentBack", { ...v, note: a.note ?? "" }) : "";
+  if (msg) e.sendWhenFree(msg);
+}
+// Runs one request if it is (still) due. Marked running and saved before the handler starts, its progress saved as it goes.
+async function runAction(o: OfficeRt, id: number) {
+  const now = Date.now();
+  const retryKinds = new Set([...handlers].filter(([, h]) => h.retry).map(([k]) => k));
+  const cur = loadActions(o).actions.find((x) => x.id === id);
+  if (!cur || !dueActions([cur], now, retryKinds).length) return;
+  if (cur.kind === "manual") { const a = updateAction(o, id, (x) => finishAction(startAction(x, now), { ok: true, text: "", links: [] }, now)); if (a) reportBack(o, a); return; }
+  const h = handlers.get(cur.kind);
+  const fail = (error: string, final: boolean) => {
+    const a = updateAction(o, id, (x) => ({ ...finishAction(x, { ok: false, error }, Date.now()), ...(final ? { tries: Math.max(x.tries, MAX_TRIES) } : {}) }));
+    if (!a) return;
+    logEvent(o, { kind: "action_failed", emp: a.by, by: "system", data: { id: a.id, action: a.kind, error } });
+    // a request that will be tried again says so only when it gives up
+    if (final || !h?.retry || a.tries >= MAX_TRIES) reportBack(o, a);
+  };
+  if (!h) return fail(t("server.actions.unknownKind", { kind: cur.kind }), true);
+  const stop = h.precheck?.(cur.payload, o, cur);
+  if (stop) return fail(stop, true);
+  const running = updateAction(o, id, (x) => startAction(x, now))!;
+  try {
+    const r = await h.run(running.payload, o, running, (progress) => { updateAction(o, id, (x) => ({ ...x, progress: { ...(x.progress ?? {}), ...progress } })); });
+    const a = updateAction(o, id, (x) => finishAction(x, { ok: true, text: r.text, links: r.links }, Date.now()));
+    if (a) { logEvent(o, { kind: "action_done", emp: a.by, by: "system", data: { id: a.id, action: a.kind } }); reportBack(o, a); }
+  } catch (err) { fail(err instanceof Error ? err.message : String(err), false); }
+}
+const runningNow = new Set<string>();
+function runDue(o: OfficeRt) {
+  const retryKinds = new Set([...handlers].filter(([, h]) => h.retry).map(([k]) => k));
+  for (const a of dueActions(loadActions(o).actions, Date.now(), retryKinds)) {
+    const key = `${o.def.id}:${a.id}`;
+    if (runningNow.has(key)) continue;
+    runningNow.add(key);
+    void runAction(o, a.id).catch((err) => console.error(`[actions] #${a.id}: ${err instanceof Error ? err.message : err}`)).finally(() => runningNow.delete(key));
+  }
+}
+// After a restart: a request left running goes back to approved; its handler skips the steps its progress shows as done.
+function recoverActions(o: OfficeRt) {
+  const doc = loadActions(o);
+  let changed = false;
+  for (const a of doc.actions) if (a.status === "running") { a.status = "approved"; a.tries = Math.max(0, a.tries - 1); changed = true; }
+  if (changed) saveActions(o, doc);
+}
+function decideAction(o: OfficeRt, id: number, to: "approved" | "rejected" | "sent_back", note?: string): { ok: true; a: Action } | { ok: false; status: number; error: string } {
+  const doc = loadActions(o);
+  const cur = doc.actions.find((x) => x.id === id);
+  if (!cur) return { ok: false, status: 404, error: t("server.notFound") };
+  const r = decide(cur, to, Date.now(), note);
+  if ("error" in r) return { ok: false, status: 409, error: t("server.org.alreadyDecided", { id }) };
+  doc.actions = doc.actions.map((x) => (x.id === id ? r : x));
+  saveActions(o, doc);
+  logEvent(o, { kind: "action_decided", emp: r.by, by: "user", data: { id, action: r.kind, status: to } });
+  if (to === "approved") runDue(o);
+  else reportBack(o, r);
+  return { ok: true, a: r };
 }
 
 // ---- the company goal: company/goal.md in the office cwd; a new goal gives the founder one open "review the team" task ----
@@ -606,7 +736,9 @@ function tick(o: OfficeRt, now = new Date()) {
     o.board.markTask(k.id, { limitWaitUntil: null, switches: 0, model: null }); // a reset came: start over on the primary, with switches again
     launch(o, k);
   }
-  // (c) the night window: the Mac stays awake (caffeinate) so nightly work runs
+  // (c) approved requests whose time came, and failed ones that retry
+  runDue(o);
+  // (d) the night window: the Mac stays awake (caffeinate) so nightly work runs
   keepAwake(now);
 }
 
@@ -671,6 +803,7 @@ function openOffice(def: OfficeDef): OfficeRt {
   board.on("status", safe("progress", (k: Task, prev: TaskStatus) => { if (k.status === "done" && prev !== "done") o.progress.award(k); }));
   o.progress.on("change", safe("progress change", () => broadcast({ type: "progress", office: def.id, progress: o.progress.state() })));
   for (const e of employees.values()) e.setColleagues(colleaguesOf(o));
+  recoverActions(o);
   return o;
 }
 // A brand-new office gets three sample employees so the first screen isn't empty (PIXEL_OFFICE_SAMPLES=0 disables).
@@ -1530,6 +1663,33 @@ r.post("/org/groups/:group/reject", (req: OReq, res) => {
   for (const p of list) decided(o, p);
   noteToFounder(o, list, note);
   res.json({ rejected: list.map((p) => p.id) });
+});
+// The approval gate: Ahmed's answers (the bot and the UI), and the images shown with a request.
+r.get("/actions", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const status = String(req.query.status ?? "");
+  res.json(loadActions(o).actions.filter((a) => !status || a.status === status));
+});
+for (const [verb, to] of [["approve", "approved"], ["reject", "rejected"], ["sendback", "sent_back"]] as const) {
+  r.post(`/actions/:id/${verb}`, (req: OReq, res) => {
+    const o = officeOf(req);
+    if (!o) return res.status(404).json({ error: t("server.notFound") });
+    const note = clean(req.body?.note, 2000) || undefined;
+    if (to === "sent_back" && !note) return res.status(400).json({ error: "a note is required to send a request back" });
+    const r2 = decideAction(o, Number(req.params.id), to, note);
+    if (!r2.ok) return res.status(r2.status).json({ error: r2.error });
+    res.json(r2.a);
+  });
+}
+r.get("/actions/:id/image/:n", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const a = loadActions(o).actions.find((x) => x.id === Number(req.params.id));
+  const file = a?.preview.images[Number((req.params as Record<string, string>).n)];
+  const real = a && file ? imageOf(o, o.employees.get(a.by), file) : undefined; // checked again: the file may have moved
+  if (!real) return res.status(404).json({ error: t("server.notFound") });
+  res.sendFile(real);
 });
 // What the founder may give an employee (the bot shows them by title on its cards).
 r.get("/capabilities", (req: OReq, res) => {

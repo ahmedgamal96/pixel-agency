@@ -8,6 +8,7 @@ import { writeFileAtomicSync } from "./fsutil.js";
 import { t } from "./runtime.js";
 import type { Proposal, teamStats } from "./org.js";
 import type { Capability } from "./capabilities.js";
+import type { Action } from "./approvals.js";
 
 export interface Colleagues {
   list(): Employee[];
@@ -29,11 +30,16 @@ export interface Colleagues {
   capabilities(): Capability[];
   proposals(status?: Proposal["status"]): Proposal[];
   stats(days: number): ReturnType<typeof teamStats>;
+  // the approval gate: anything that acts outside the office becomes a request Ahmed decides; the office runs it and reports back
+  request(self: Employee, r: RequestIn): { ok: true; id: number } | { ok: false; error: string };
+  myRequests(self: Employee, status?: Action["status"]): Action[];
 }
+
+export interface RequestIn { capability: string; kind: string; summary: string; preview: { text: string; images: string[] }; payload: unknown; at?: number }
 
 export type Proposed = { ok: true; ids: number[]; group?: number } | { ok: false; error: string };
 
-export const OFFICE_TOOLS = ["remember", "propose_idea", "list_ideas", "promote_idea", "review_idea", "edit_idea", "list_colleagues", "message_colleague", "raise_hand", "share_note", "read_notes", "edit_note", "delete_note", "list_tasks", "update_task", "assign_task", "start_task", "colleague_activity", "read_goal", "list_capabilities", "team_stats", "propose_team", "propose_hire", "propose_change", "propose_retire", "propose_manager", "list_proposals"].map((n) => `mcp__office__${n}`);
+export const OFFICE_TOOLS = ["remember", "propose_idea", "list_ideas", "promote_idea", "review_idea", "edit_idea", "list_colleagues", "message_colleague", "raise_hand", "share_note", "read_notes", "edit_note", "delete_note", "list_tasks", "update_task", "assign_task", "start_task", "colleague_activity", "read_goal", "list_capabilities", "team_stats", "propose_team", "propose_hire", "propose_change", "propose_retire", "propose_manager", "list_proposals", "request_approval", "list_my_requests"].map((n) => `mcp__office__${n}`);
 
 const text = (s: string, isError = false) => ({ content: [{ type: "text" as const, text: s }], ...(isError ? { isError: true } : {}) });
 
@@ -80,7 +86,24 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
   };
   type HireIn = { name: string; role: string; department: string; prompt: string; model?: string; fallback_model?: string; permission_mode?: string; capabilities?: string[]; schedules?: unknown[] };
   const hireOf = (h: HireIn) => ({ name: h.name, role: h.role, department: h.department, prompt: h.prompt, model: h.model, fallbackModel: h.fallback_model, permissionMode: h.permission_mode, capabilities: h.capabilities, schedules: h.schedules });
+  const requested = (r: ReturnType<Colleagues["request"]>) => (r.ok ? text(t("server.actions.requested", { id: r.id })) : text(r.error, true));
+  const actionLine = (a: Action) => `#${a.id} [${a.status}] ${a.kind} — ${a.summary.replace(/\s+/g, " ").slice(0, 160)}${a.note ? ` — ${t("server.actions.noteTag")}: ${a.note}` : ""}${a.result ? ` → ${a.result.text}${a.result.links.length ? ` ${a.result.links.join(" ")}` : ""}` : ""}${a.error ? ` → ${a.error}` : ""}`;
+  const testTools = process.env.PIXEL_OFFICE_TEST_HANDLERS === "1" ? [
+    tool("test_echo", "test only", { text: z.string() }, async ({ text: s }) =>
+      requested(colleagues.request(self, { capability: "test", kind: "test.echo", summary: `echo ${s}`, preview: { text: s, images: [] }, payload: { text: s } }))),
+  ] : [];
   return [
+      ...testTools,
+      // ---- the approval gate (everyone) ----
+      tool("request_approval", t("server.actions.requestDesc"), {
+        summary: z.string().describe(t("server.actions.summaryDesc")), details: z.string().describe(t("server.actions.detailsDesc")),
+        images: z.array(z.string()).optional().describe(t("server.actions.imagesDesc")),
+      }, async ({ summary, details, images }) =>
+        requested(colleagues.request(self, { capability: "manual", kind: "manual", summary, preview: { text: details, images: images ?? [] }, payload: {} }))),
+      tool("list_my_requests", t("server.actions.listDesc"), { status: z.enum(["pending", "approved", "rejected", "sent_back", "running", "done", "failed"]).optional() }, async ({ status }) => {
+        const list = colleagues.myRequests(self, status);
+        return text(list.length ? list.slice(-30).map(actionLine).join("\n") : t("server.actions.none"));
+      }),
       // ---- the founder: only the office's founder (cfg.founder) may use these ----
       tool("read_goal", t("server.org.goalDesc"), {}, async () => {
         if (!self.cfg.founder) return notFounder();

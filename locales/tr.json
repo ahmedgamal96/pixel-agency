@@ -368,6 +368,25 @@
       "liveNo": "son committen önce, yani henüz onu çalıştırmıyor",
       "rule": "Durum sorulduğunda bu özete ve panoya güven, oturum başındaki bilgiye değil. Doğrulayamıyorsan tahmin etme, doğrulayamadığını söyle."
     },
+    "actions": {
+      "requestDesc": "Ask Ahmed to approve something you are about to do outside the office that no office tool does for you (for example posting or sending in the browser). Wait for the answer message before doing it; if it is refused or sent back, do not do it.",
+      "summaryDesc": "One line: what you want to do, where.",
+      "detailsDesc": "Exactly what will go out (the full text, the recipient, the time).",
+      "imagesDesc": "Image files in your working folder to show with the request (paths relative to it).",
+      "listDesc": "Your requests for Ahmed's approval and what happened to them.",
+      "requested": "Request #{id} is waiting for Ahmed's approval. You will get a message with the answer; do not act on it before.",
+      "noCapability": "You do not have the capability \"{capability}\" (the founder proposes it, Ahmed approves). Nothing was requested.",
+      "unknownKind": "Unknown request kind: {kind}",
+      "badImage": "Image not found in your working folder: {file}",
+      "none": "No requests yet.",
+      "noteTag": "note",
+      "done": "Request #{id} ({summary}) was approved and done: {result}",
+      "failed": "Request #{id} ({summary}) failed: {error}",
+      "rejected": "Ahmed rejected request #{id} ({summary}).{note}",
+      "sentBack": "Ahmed sent request #{id} ({summary}) back: {note}\nChange it and send a new request.",
+      "approvedManual": "Ahmed approved request #{id} ({summary}). Go ahead.",
+      "notePrefix": " His note: {note}"
+    },
     "org": {
       "founderOnly": "Only the office's founder can use this tool.",
       "goalDesc": "Founder only. The company goal Ahmed set (company/goal.md): what the team is for.",
