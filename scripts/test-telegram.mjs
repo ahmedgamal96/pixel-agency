@@ -330,6 +330,18 @@ const named = (list, name) => list.filter((c) => c[0] === name);
     await handleUpdate(cb("xa:5", 999), f2.deps);
     assert.equal(f2.calls.office.length + f2.calls.tg.length, 0);
   }
+  {
+    const ref = "a".repeat(24);
+    const { deps, calls } = fakes([], [], [action(3, { approvalRef: ref, account: "111:222" })]);
+    deps.approverId = "101";
+    const button = (data, user) => { const update = cb(data); update.callback_query.from = { id: user }; return update; };
+    await handleUpdate(button(`xa:3:${ref}`, 999), deps);
+    await handleUpdate(button(`xa:3:${"b".repeat(24)}`, 101), deps);
+    assert.equal(named(calls.office, "approveAction").length, 0, "other group members and old office buttons cannot approve");
+    await handleUpdate(button(`xa:3:${ref}`, 101), deps);
+    assert.equal(named(calls.office, "approveAction").length, 1);
+    assert.match(actionCard(action(3, { account: "111:222" }), "Sara", caps).text, /Facebook: 111.*Instagram: 222/);
+  }
   // the watcher: images first, then the card; a failed one → one message with the error, replying to the card
   {
     const acts = [action(7, { preview: { text: "caption", images: ["/a.png", "/b.png"] } })];
@@ -353,14 +365,24 @@ const named = (list, name) => list.filter((c) => c[0] === name);
     await syncActions(deps, acts, employees, caps);
     assert.ok(named(calls.tg, "send").at(-1)[1].includes("https://fb.com/p/1"));
   }
-  // Final review: what Ahmed approves is all shown. A long text comes in parts before the card; a missing image is said;
-  // a failure that will not be retried does not promise a retry.
+  // A missing image withholds the controls. Confirmed preview parts survive a temporary failure before the buttons.
   {
     const long = Array.from({ length: 9000 }, (_, i) => String.fromCharCode(97 + (i % 26))).join("");
     const acts = [action(9, { preview: { text: long, images: ["/a.png", "/b.png"] } })];
     const { calls, deps } = fakes([], [], acts);
-    deps.office.actionImage = async (id, n) => { if (n === 1) throw new Error("404"); return { data: Buffer.from([1]), name: "a.png" }; };
+    let missing = true;
+    deps.office.actionImage = async (id, n) => { if (n === 1 && missing) throw new Error("404"); return { data: Buffer.from([1]), name: "a.png" }; };
     deps.state = {};
+    await assert.rejects(syncActions(deps, acts, employees, caps), /404/);
+    assert.equal(calls.tg.length, 0, "nothing to approve without all images");
+    missing = false;
+    const send = deps.tg.send;
+    let failure = true;
+    deps.tg.send = async (text, buttons, replyTo) => {
+      if (buttons && failure) { failure = false; throw new Error("temporary send error"); }
+      return send(text, buttons, replyTo);
+    };
+    await assert.rejects(syncActions(deps, acts, employees, caps), /temporary send error/);
     await syncActions(deps, acts, employees, caps);
     const sends = named(calls.tg, "send");
     assert.ok(sends.length >= 3, "parts, then the card");
@@ -368,7 +390,8 @@ const named = (list, name) => list.filter((c) => c[0] === name);
     assert.ok(sends.map((c) => c[1]).join("").replace(/[^a-z]/g, "").includes(long), "the whole text reached Telegram");
     const card = sends.at(-1);
     assert.deepEqual(card[2].map((b) => b.data), ["xa:9", "xr:9", "xs:9"]);
-    assert.match(card[1], /1 من 2/, "the card says an image is missing");
+    assert.equal(named(calls.tg, "sendPhotos").length, 1, "already delivered photos are not resent");
+    assert.equal(sends.filter((c) => !c[2]).length, 3, "already delivered text is not resent");
     const { actionOutcome } = await import(path.join(dist, "format.js"));
     const failed = action(10, { status: "failed", error: "stale: newer message", tries: 1 });
     assert.ok(!actionOutcome({ ...failed, retry: false }).includes("تاني"), "no retry promised for a reply");

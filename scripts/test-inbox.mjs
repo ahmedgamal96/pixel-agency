@@ -166,10 +166,14 @@ console.log("inbox graph ok");
     for (const k of (await get("/board")).tasks) await off.put(`/board/tasks/${k.id}`, { status: "done" }); // free the employees
     assert.equal((await call("h", "meta_reply", { thread: "m-t_1", text: "It is 200 EGP" })).isError, false);
     const req1 = (await get("/actions?status=pending")).find((a) => a.kind === "meta.reply");
+    assert.equal((await call("h", "meta_reply", { thread: "m-t_1", text: "Another answer" })).isError, false);
+    const duplicate = (await get("/actions?status=pending")).find((a) => a.id !== req1.id);
     assert.match(req1.preview.text, /Price of the course\?/);
     assert.match(req1.preview.text, /It is 200 EGP/);
     assert.equal((await post(`/actions/${req1.id}/approve`, {})).status, 200);
+    assert.equal((await post(`/actions/${duplicate.id}/approve`, {})).status, 200);
     await until("reply sent", async () => (await get("/actions")).find((a) => a.id === req1.id).status === "done");
+    assert.equal((await get("/actions")).find((a) => a.id === duplicate.id).status, "failed", "distinct approvals for the same customer message still send one reply");
     assert.equal(st.sent.length, 1, "sent once");
     assert.equal(st.sent[0].body.messaging_type, "RESPONSE");
     assert.match((await call("h", "meta_threads", {})).text, /answered/);

@@ -207,6 +207,7 @@ export class Employee extends EventEmitter {
   private preamble = ""; // told to the model with the next chat message (e.g. "the meeting is over")
 
   private q?: Query;
+  private claudeLimitRejected = false;
   private cx?: { kill: () => void };  // the Codex engine: one process per turn, present while its loop runs
   private parked = false;              // the turn that ends now parked its task on a usage limit (no "session error" block)
   private runningFor?: string;        // the session the running process belongs to: "chat", "task:<id>" or "side"
@@ -950,6 +951,7 @@ export class Employee extends EventEmitter {
   // Starts a process for one session (`key`): "chat", "task:<id>" or "side".
   private start(key: string) {
     this.runningFor = key;
+    this.claudeLimitRejected = false;
     if (this.carry.length) this.inbox.unshift(...this.carry.splice(0));
     const gen = this.generation;
     if (this.engine === "codex") { void this.runCodex(gen, key); return; }
@@ -1019,7 +1021,9 @@ export class Employee extends EventEmitter {
     } catch (err) {
       if (this.generation !== gen) return;
       this.flushStream();
-      const msg = (err as Error)?.message ?? String(err);
+      const message = (err as Error)?.message ?? String(err);
+      const msg = this.claudeLimitRejected ? `Claude subscription usage limit: ${message}` : message;
+      this.claudeLimitRejected = false;
       // a plan limit the SDK throws instead of reporting as a result: switch or park the task like on the result path
       const limitHit = taskOf(key) !== undefined && isUsageLimit(msg);
       if (limitHit && this.onUsageLimit(key, msg)) return;
@@ -1083,6 +1087,7 @@ export class Employee extends EventEmitter {
       }
       case "rate_limit_event":
         if (this.engine !== "claude") break; // OpenRouter's limits are not the Claude plan's
+        this.claudeLimitRejected = m.rate_limit_info.status === "rejected";
         fromClaudeRateLimit(m.rate_limit_info as unknown as Record<string, unknown>);
         break;
       case "result": {
@@ -1103,10 +1108,12 @@ export class Employee extends EventEmitter {
         // an API error (overloaded, 429, model not found) can end a turn as "success" with is_error: in a task session it is
         // worth a retry when it passes, and blocks the task when it does not
         const detail = m.subtype === "success" ? (taskOf(key) !== undefined && m.is_error ? m.result || "error" : undefined)
-          : "errors" in m && Array.isArray(m.errors) ? m.errors.join("; ") : m.subtype;
+          : "errors" in m && Array.isArray(m.errors) ? m.errors.join("; ") || m.subtype : m.subtype;
+        const failure = detail && this.claudeLimitRejected ? `Claude subscription usage limit: ${detail}` : detail;
+        this.claudeLimitRejected = false;
         // more turns queued inside the CLI follow without further input: the employee is not free yet
         const more = (m.queued_turn_count ?? 0) > 0 && !this.interrupting;
-        this.endTurn(detail, m.duration_ms, !!detail && /No conversation found/i.test(detail), more);
+        this.endTurn(failure, m.duration_ms, !!detail && /No conversation found/i.test(detail), more);
         break;
       }
     }

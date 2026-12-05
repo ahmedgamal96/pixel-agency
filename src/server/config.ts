@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { isObject, readJsonSafe, writeJsonAtomicSync } from "./fsutil.js";
 
@@ -51,6 +52,12 @@ export interface Root {
   root: string;      // folder that holds config.json
   base: string;      // relative paths in config.json resolve against this
   defaultCwd: string;
+}
+
+// Keep credentials outside project folders. Project-mode offices often share the same ID.
+export function officeSecretFile(root: Root, officeId: string, group: string, extension: string): string {
+  const scope = root.mode === "global" ? [] : ["projects", createHash("sha256").update(root.root).digest("hex")];
+  return path.join(HOME_DIR(), ...scope, group, `${officeId}.${extension}`);
 }
 
 export function projectRoot(projectDir: string): Root {

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -28,7 +29,8 @@ process.stdin.resume(); process.stdin.on("end", () => {
     fs.writeFileSync(path.join(home, "employees", id, "agent.md"), `---\nname: ${id.toUpperCase()}\nrole: r-${id}\ncolor: #fff\nmodel: gpt-5\ncwd: ${work[id]}\n${extra}---\nTest.\n`);
   }
   fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ cwd, ...config }));
-  for (const [rel, body] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(home, rel)), { recursive: true }); fs.writeFileSync(path.join(home, rel), body); }
+  const approvalKey = randomBytes(32).toString("hex");
+  for (const [rel, body] of Object.entries({ "approvals/main.key": approvalKey, ...files })) { fs.mkdirSync(path.dirname(path.join(home, rel)), { recursive: true }); fs.writeFileSync(path.join(home, rel), body, { mode: 0o600 }); }
 
   const port = 4900 + Math.floor(Math.random() * 90);
   const child = spawn(process.execPath, [path.resolve(import.meta.dirname, "..", "bin", "pixel-office.js"), "--global", "--no-open", "--port", String(port)], {
@@ -42,8 +44,9 @@ process.stdin.resume(); process.stdin.on("end", () => {
   if (!up) { child.kill(); throw new Error("server did not answer\n" + log); }
   const office = (await (await fetch(`${api}/options`)).json()).offices[0].id;
   const O = `${api}/offices/${office}`;
-  const req = (method) => (p, body) => fetch(O + p, { method, headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
-  const get = async (p) => (await fetch(O + p)).json();
+  const approvalHeaders = { authorization: `Bearer ${approvalKey}` };
+  const req = (method) => (p, body) => fetch(O + p, { method, headers: { "content-type": "application/json", ...(p.startsWith("/actions") ? approvalHeaders : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const get = async (p) => (await req("GET")(p)).json();
   // a board task started for the employee gives it a turn, and so its office-tools address
   const urls = {};
   const urlOf = async (id) => {
@@ -62,5 +65,5 @@ process.stdin.resume(); process.stdin.on("end", () => {
     return { isError: !!msg.result.isError, text: msg.result.content.map((c) => c.text).join("\n") };
   };
   const stop = async () => { try { await fetch(`${api}/shutdown`, { method: "POST" }); await sleep(1500); } catch {} child.kill(); fs.rmSync(home, { recursive: true, force: true }); };
-  return { home, cwd, O, api, get, post: req("POST"), put: req("PUT"), call, urlOf, stop, log: () => log, kill: () => child.kill() };
+  return { home, cwd, O, api, get, post: req("POST"), put: req("PUT"), approvalHeaders, call, urlOf, stop, log: () => log, kill: () => child.kill() };
 }

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import type { Task } from "../server/board.js";
 import type { Quota } from "../server/quota.js";
@@ -9,6 +10,8 @@ import type { Proposal } from "../server/org.js";
 import type { Capability } from "../server/capabilities.js";
 import { type Button, type Member, ALREADY_CLOSED, APPROVED, REJECTED, actionCard, actionOutcome, eveningReport, morningReport, parseCallback, problemCard, proposalCard, reviewCard, teamCard } from "./format.js";
 import type { Action } from "../server/approvals.js";
+import { UNCONFIRMED_DELIVERY } from "../server/approvals.js";
+import { readJsonSafe, writeJsonAtomicSync } from "../server/fsutil.js";
 
 // The Telegram bot: Ahmed follows the office and approves work from his phone. A separate process that talks to the office
 // only through its local REST API. It answers one chat (TELEGRAM_CHAT_ID); everything else is ignored without a word.
@@ -17,15 +20,18 @@ export interface Deps {
   office: OfficeClient;
   tg: TelegramClient;
   chatId: string;
+  approverId?: string;
   now(): Date;
   state?: BotState;
+  saveActions?(): void;
 }
 
 export interface BotState {
   awaitingNote?: number; // after "send back": the next text is the note for this task
   awaitingTeamNote?: number; // after "reject all" on a team: the next text is the note to the founder
   awaitingActionNote?: number; // after "send back" on a request: the next text is the note to the employee
-  actionCards?: Map<number, number>; // request id → the message id of its card (results reply to it)
+  actionCards?: Map<string, number>; // request ref → the message id of its card (results reply to it)
+  actionPreviews?: Map<string, { photos: boolean; parts: number }>;
   actionsSeen?: Set<string>; // what the watcher already sent: "card:<id>" and "<id>:<status>:<tries>"
   actionsPrimed?: boolean;
   quiet?: Set<number>;   // tasks the bot itself just changed: the next board diff sends no card for them
@@ -47,14 +53,20 @@ export async function handleUpdate(update: Update, deps: Deps): Promise<void> {
   const cq = update.callback_query;
   const chat = String(cq ? cq.message?.chat?.id ?? cq.from?.id : update.message?.chat?.id ?? "");
   if (!chat || chat !== String(deps.chatId)) return; // Review Focus 4: not Ahmed's chat → silence, no office call
+  if (deps.approverId && String((cq ?? update.message)?.from?.id ?? "") !== deps.approverId) return;
   const state = (deps.state ??= {});
   if (cq) return onButton(cq, deps, state);
   const text = String(update.message?.text ?? "").trim();
   if (!text) return;
   if (!text.startsWith("/") && state.awaitingActionNote !== undefined) {
     const id = state.awaitingActionNote;
+    try { await deps.office.sendBackAction(id, text); }
+    catch (err) {
+      if (/^409\b/.test((err as Error).message)) { state.awaitingActionNote = undefined; await deps.tg.send(ALREADY_CLOSED); }
+      else await deps.tg.send("المكتب مردّش على التعديل. ابعت نفس الرسالة تاني.");
+      return;
+    }
     state.awaitingActionNote = undefined;
-    try { await deps.office.sendBackAction(id, text); } catch { await deps.tg.send(ALREADY_CLOSED); return; } // decided meanwhile
     await deps.tg.send(`↩️ الطلب #${id} رجع للموظف بملاحظتك.`);
     return;
   }
@@ -114,7 +126,7 @@ async function onButton(cq: any, deps: Deps, state: NonNullable<Deps["state"]>) 
   if (!p) { await deps.tg.answer(cq.id); return; }
   if (p.act === "oa" || p.act === "or") return onProposalButton(cq, p.act, p.id, deps);
   if (p.act === "ga" || p.act === "gr") return onTeamButton(cq, p.act, p.id, deps, state);
-  if (p.act === "xa" || p.act === "xr" || p.act === "xs") return onActionButton(cq, p.act, p.id, deps, state);
+  if (p.act === "xa" || p.act === "xr" || p.act === "xs") return onActionButton(cq, p.act, p.id, p.ref, deps, state);
   const k = (await deps.office.board()).tasks.find((x) => x.id === p.id);
   if (!k || k.status !== "review") { await deps.tg.answer(cq.id, ALREADY_CLOSED); return; } // Review Focus 5
   const msgId = Number(cq.message?.message_id);
@@ -135,9 +147,9 @@ async function onButton(cq: any, deps: Deps, state: NonNullable<Deps["state"]>) 
 }
 
 // A request through the approval gate. Approve → the office runs it and the watcher sends the outcome; send back → the next text is the note.
-async function onActionButton(cq: any, act: "xa" | "xr" | "xs", id: number, deps: Deps, state: BotState) {
+async function onActionButton(cq: any, act: "xa" | "xr" | "xs", id: number, ref: string | undefined, deps: Deps, state: BotState) {
   const a = (await deps.office.actions()).find((x) => x.id === id);
-  if (!a || a.status !== "pending") { await deps.tg.answer(cq.id, ALREADY_CLOSED); return; } // Review Focus 1
+  if (!a || a.status !== "pending" || a.approvalRef !== ref) { await deps.tg.answer(cq.id, ALREADY_CLOSED); return; }
   const msgId = Number(cq.message?.message_id);
   if (act === "xs") {
     state.awaitingActionNote = id;
@@ -146,7 +158,10 @@ async function onActionButton(cq: any, act: "xa" | "xr" | "xs", id: number, deps
     return;
   }
   try { if (act === "xa") await deps.office.approveAction(id); else await deps.office.rejectAction(id); }
-  catch (err) { await deps.tg.answer(cq.id); if (msgId) await deps.tg.edit(msgId, `⚠️ الطلب #${id}: ${errorText(err)}`); return; }
+  catch (err) {
+    await deps.tg.answer(cq.id, /^409\b/.test((err as Error).message) ? ALREADY_CLOSED : "المكتب مردّش على القرار. جرّب الزر تاني.");
+    return;
+  }
   await deps.tg.answer(cq.id);
   if (msgId) await deps.tg.edit(msgId, `${act === "xa" ? `${APPROVED}، بيتنفذ` : REJECTED}: الطلب #${id} — ${a.summary}${a.at && act === "xa" ? " (في ميعاده)" : ""}`);
 }
@@ -156,25 +171,52 @@ async function onActionButton(cq: any, act: "xa" | "xr" | "xs", id: number, deps
 export async function syncActions(deps: Deps, actions: Action[], employees: Member[], caps: Capability[]) {
   const state = (deps.state ??= {});
   const seen = (state.actionsSeen ??= new Set()), cards = (state.actionCards ??= new Map());
-  const key = (a: Action) => `${a.id}:${a.status}:${a.tries}`;
-  if (!state.actionsPrimed) { state.actionsPrimed = true; for (const a of actions) if (a.status !== "pending") { seen.add(`card:${a.id}`); seen.add(key(a)); } }
-  for (const a of actions) {
-    if (a.status === "pending" && !seen.has(`card:${a.id}`)) {
-      seen.add(`card:${a.id}`);
-      const name = employees.find((e) => e.id === a.by)?.name ?? a.by;
-      const files: Array<{ data: Buffer; name: string }> = [];
-      if (a.preview.images.length) {
-        for (let n = 0; n < Math.min(10, a.preview.images.length); n++) { try { files.push(await deps.office.actionImage(a.id, n)); } catch {} }
-        if (files.length) await deps.tg.sendPhotos(files, `طلب #${a.id}`);
-      }
-      const c = actionCard(a, name, caps, files.length);
-      for (const [i, part] of c.parts.entries()) await deps.tg.send(`📝 طلب #${a.id} (${i + 1}/${c.parts.length})\n${part}`);
-      cards.set(a.id, (await deps.tg.send(c.text, c.buttons)).message_id);
-      continue;
+  const previews = (state.actionPreviews ??= new Map());
+  const reference = (a: Action) => a.approvalRef ?? `${a.id}:${a.created}`;
+  const key = (a: Action) => `${reference(a)}:${a.status}:${a.tries}`;
+  if (!state.actionsPrimed) {
+    state.actionsPrimed = true;
+    for (const a of actions) {
+      if (a.status !== "pending" && !a.error?.includes(UNCONFIRMED_DELIVERY)) { seen.add(`card:${reference(a)}`); seen.add(key(a)); }
     }
-    const line = actionOutcome(a);
-    if (line && !seen.has(key(a))) { seen.add(key(a)); await deps.tg.send(line, undefined, cards.get(a.id)); }
+    deps.saveActions?.();
   }
+  const errors: unknown[] = [];
+  for (const a of actions) {
+    try {
+      const ref = reference(a);
+      if (a.status === "pending" && !seen.has(`card:${ref}`)) {
+        const name = employees.find((e) => e.id === a.by)?.name ?? a.by;
+        const preview = previews.get(ref) ?? { photos: false, parts: 0 };
+        previews.set(ref, preview);
+        if (a.preview.images.length && !preview.photos) {
+          const files = await Promise.all(a.preview.images.map((_, i) => deps.office.actionImage(a.id, i)));
+          const sent = await deps.tg.sendPhotos(files, `طلب #${a.id}`);
+          if (sent.length !== files.length) throw new Error(`Telegram did not confirm every image for action #${a.id}`);
+          preview.photos = true;
+          deps.saveActions?.();
+        }
+        const card = actionCard(a, name, caps);
+        while (preview.parts < card.parts.length) {
+          const i = preview.parts;
+          await deps.tg.send(`📝 طلب #${a.id} (${i + 1}/${card.parts.length})\n${card.parts[i]}`);
+          preview.parts++;
+          deps.saveActions?.();
+        }
+        cards.set(ref, (await deps.tg.send(card.text, card.buttons)).message_id);
+        previews.delete(ref);
+        seen.add(`card:${ref}`);
+        deps.saveActions?.();
+      }
+      const line = actionOutcome(a);
+      if (line && !seen.has(key(a))) {
+        await deps.tg.send(line, undefined, cards.get(ref));
+        seen.add(key(a));
+        deps.saveActions?.();
+      }
+    } catch (err) { errors.push(err); }
+  }
+  if (errors.length) throw errors[0];
 }
 
 const errorText = (err: unknown) => { const raw = err instanceof Error ? err.message : String(err); return /"error"\s*:\s*"([^"]+)"/.exec(raw)?.[1] ?? raw; };
@@ -266,10 +308,22 @@ const dayOf = (d: Date) => `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()
 async function main() {
   const token = process.env.TELEGRAM_BOT_TOKEN, chatId = process.env.TELEGRAM_CHAT_ID;
   if (!token || !chatId) { console.error("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are required (see docs/AGENCY.md)."); process.exit(1); }
+  const approverId = process.env.TELEGRAM_APPROVER_ID;
+  if (chatId.startsWith("-") && !/^\d+$/.test(approverId ?? "")) { console.error("TELEGRAM_APPROVER_ID is required for Telegram groups."); process.exit(1); }
+  const approvalKey = process.env.PO_APPROVAL_KEY;
+  if (!/^[a-f0-9]{64}$/i.test(approvalKey ?? "")) { console.error("PO_APPROVAL_KEY is required for approval requests (see docs/AGENCY.md)."); process.exit(1); }
   const base = (process.env.PO_URL ?? `http://127.0.0.1:${officePort()}`).replace(/\/$/, "");
-  const office = officeClient(base, process.env.PO_OFFICE || undefined);
+  const officeId = process.env.PO_OFFICE || undefined;
+  const office = officeClient(base, officeId, approvalKey);
   const tg = telegramClient(token, chatId);
-  const deps: Deps = { office, tg, chatId, now: () => new Date(), state: {} };
+  const scope = createHash("sha256").update(JSON.stringify([token.split(":")[0], chatId, base, officeId, approvalKey])).digest("hex");
+  const file = path.join(process.env.PIXEL_OFFICE_HOME || path.join(os.homedir(), ".pixel-office"), "telegram", `${scope}.json`);
+  const previous = readJsonSafe<{ seen: string[]; cards: Array<[string, number]>; previews: Array<[string, { photos: boolean; parts: number }]> } | null>(file, () => null, {
+    label: "telegram approvals", validate: (d) => !!d && typeof d === "object" && ["seen", "cards", "previews"].every((k) => Array.isArray((d as Record<string, unknown>)[k])),
+  });
+  const state: BotState = previous ? { actionsPrimed: true, actionsSeen: new Set(previous.seen), actionCards: new Map(previous.cards), actionPreviews: new Map(previous.previews) } : {};
+  const saveActions = () => writeJsonAtomicSync(file, { seen: [...state.actionsSeen ?? []], cards: [...state.actionCards ?? []], previews: [...state.actionPreviews ?? []] });
+  const deps: Deps = { office, tg, chatId, approverId, now: () => new Date(), state, saveActions };
   const morning = normHHMM(process.env.REPORT_MORNING, "09:00"), evening = normHHMM(process.env.REPORT_EVENING, "21:00");
   // a report whose time already passed today is not sent on start-up (a restart must not repeat it)
   const start = new Date();

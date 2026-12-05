@@ -87,9 +87,9 @@ export function problemCard(task: Task | null, quota: Quota): string {
 export type CallbackAct = "ap" | "rj" | "sb" | "oa" | "or" | "ga" | "gr" | "xa" | "xr" | "xs";
 // ap / rj / sb: a task in review (approve, reject, send back); oa / or: one founder proposal; ga / gr: a whole team (its group);
 // xa / xr / xs: a request through the approval gate (approve, reject, send back)
-export const parseCallback = (data: string): { act: CallbackAct; id: number } | null => {
-  const m = /^(ap|rj|sb|oa|or|ga|gr|xa|xr|xs):(\d+)$/.exec(data ?? "");
-  return m ? { act: m[1] as CallbackAct, id: Number(m[2]) } : null;
+export const parseCallback = (data: string): { act: CallbackAct; id: number; ref?: string } | null => {
+  const m = /^(ap|rj|sb|oa|or|ga|gr|xa|xr|xs):(\d+)(?::([a-f0-9]{24}))?$/.exec(data ?? "");
+  return m ? { act: m[1] as CallbackAct, id: Number(m[2]), ...(m[3] ? { ref: m[3] } : {}) } : null;
 };
 
 const DAY_AR: Record<string, string> = { sat: "سبت", sun: "حد", mon: "اتنين", tue: "تلات", wed: "أربع", thu: "خميس", fri: "جمعة" };
@@ -156,24 +156,39 @@ export function teamCard(group: Proposal[], caps: Capability[]): { text: string;
 // A request through the approval gate: who asks, for what (the capability's title), what exactly goes out, and when.
 const dayTime = (ms: number) => { const d = new Date(ms); return `${d.getDate()}/${d.getMonth() + 1} ${hhmm(ms)}`; };
 // The card for a request. Ahmed approves exactly what runs, so the whole text is shown: on the card when it fits, else in
-// parts sent before it (Telegram takes 4096 characters a message). `shown` is how many images reached Telegram.
+// parts sent before it (Telegram takes 4096 characters a message).
 const CARD_TEXT = 3000, PART = 3500;
-export function actionCard(a: Action, employeeName: string, caps: Capability[] = [], shown = a.preview.images.length): { text: string; buttons: Button[]; parts: string[] } {
+export function actionCard(a: Action, employeeName: string, caps: Capability[] = []): { text: string; buttons: Button[]; parts: string[] } {
   const what = a.kind === "manual" ? "طلب موافقة" : caps.find((c) => c.id === a.capability)?.title ?? a.capability;
   const lines = [`🔐 طلب #${a.id} من ${employeeName} — ${what}`, "", a.summary];
+  if (a.account) {
+    const [page, instagram] = a.account.split(":");
+    lines.push(`حساب Meta — Facebook: ${page}${instagram ? ` · Instagram: ${instagram}` : ""}`);
+  }
   if (a.at) lines.push(`🕒 الميعاد: ${dayTime(a.at)}`);
   const n = a.preview.images.length;
-  if (n) lines.push(shown < n ? `⚠️ ${shown} من ${n} صور بس وصلت (فوق): متوافقش قبل ما تشوفهم` : `🖼 ${n} صورة (فوق)`);
+  if (n) lines.push(`🖼 ${n} صورة (فوق)`);
   const parts: string[] = [];
   if (a.preview.text.length <= CARD_TEXT) { if (a.preview.text) lines.push("", a.preview.text); }
   else {
-    for (let i = 0; i < a.preview.text.length; i += PART) parts.push(a.preview.text.slice(i, i + PART));
+    let start = 0;
+    while (start < a.preview.text.length) {
+      let end = Math.min(start + PART, a.preview.text.length);
+      const lastUnit = a.preview.text.charCodeAt(end - 1);
+      if (end < a.preview.text.length && lastUnit >= 0xd800 && lastUnit <= 0xdbff) end--;
+      parts.push(a.preview.text.slice(start, end));
+      start = end;
+    }
     lines.push("", `📝 النص كامل في ${parts.length} رسايل فوق`);
   }
-  return { text: lines.join("\n"), parts, buttons: [{ text: "✅ موافق", data: `xa:${a.id}` }, { text: "❌ رفض", data: `xr:${a.id}` }, { text: "✏️ رجّعه بتعديل", data: `xs:${a.id}` }] };
+  const id = a.approvalRef ? `${a.id}:${a.approvalRef}` : String(a.id);
+  return { text: lines.join("\n"), parts, buttons: [{ text: "✅ موافق", data: `xa:${id}` }, { text: "❌ رفض", data: `xr:${id}` }, { text: "✏️ رجّعه بتعديل", data: `xs:${id}` }] };
 }
 export function actionOutcome(a: Action): string | undefined {
   if (a.status === "done") return `✅ الطلب #${a.id} اتنفذ: ${a.summary}${a.result?.text ? `\n${a.result.text}` : ""}${a.result?.links.length ? `\n${a.result.links.join("\n")}` : ""}`;
-  if (a.status === "failed") return `⚠️ الطلب #${a.id} متنفذش: ${a.error ?? ""}${a.retry && a.tries < 3 ? " (هيتجرب تاني لوحده)" : ""}`;
+  if (a.status === "failed") {
+    const links = Object.values(a.progress ?? {}).flatMap((step) => step && typeof step === "object" && "url" in step && typeof step.url === "string" ? [step.url] : []);
+    return `⚠️ الطلب #${a.id}: ${a.error ?? "التنفيذ فشل"}${a.retry && a.tries < 3 ? " (هيتجرب تاني لوحده)" : ""}${links.length ? `\nاللي اتنشر بالفعل:\n${links.join("\n")}` : ""}`;
+  }
   return undefined;
 }

@@ -1,33 +1,58 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { HOME_DIR, loadSettings, officeSecretFile, resolveRoot, type Root } from "./config.js";
 import type { Fetched, Thread, InboxMessage } from "./inbox.js";
 
-// Meta (Facebook Page + Instagram professional account) through the Graph API with plain fetch. The page token lives only in
-// ~/.pixel-office/meta.json (mode 600); nothing this module returns or prints contains it.
+// Meta (Facebook Page + Instagram professional account) through the Graph API with plain fetch.
 
 export interface MetaConfig { pageId: string; igUserId?: string; pageToken: string; graphVersion: string }
 export type Fetch = (url: string | URL, init?: RequestInit) => Promise<Response>;
 
 const DEFAULT_VERSION = "v21.0";
-export const metaFile = () => path.join(process.env.PIXEL_OFFICE_HOME || path.join(os.homedir(), ".pixel-office"), "meta.json");
+export const metaFile = () => path.join(HOME_DIR(), "meta.json");
+export const metaAccount = (cfg: MetaConfig) => `${cfg.pageId}:${cfg.igUserId ?? ""}`;
 
-let warned = false;
+// The old shared file belongs only to the original standalone main office. Named offices opt in individually.
+export function officeMetaConfig(root: Root, officeId: string, officeIds: string[], allowLegacy: boolean): MetaConfig | null {
+  const configFor = (id: string) => {
+    const file = officeSecretFile(root, id, "meta", "json");
+    return loadMetaConfig(allowLegacy && root.mode === "global" && id === "main" && officeIds.length === 1 && !fs.existsSync(file) ? metaFile() : file);
+  };
+  const cfg = configFor(officeId);
+  if (!cfg) return null;
+  for (const id of officeIds) {
+    if (id === officeId) continue;
+    const other = configFor(id);
+    if (other && (other.pageId === cfg.pageId || (cfg.igUserId && other.igUserId === cfg.igUserId))) return null;
+  }
+  return cfg;
+}
+
+const warnedFiles = new Set<string>();
 export function loadMetaConfig(file = metaFile()): MetaConfig | null {
   let raw: Record<string, unknown>;
-  try { raw = JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
+  try {
+    const fd = fs.openSync(file, "r");
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) return null;
+      if (process.platform !== "win32" && (st.mode & 0o077)) {
+        if (!warnedFiles.has(file)) console.warn(`[meta] refusing ${file}: run chmod 600 on the configuration file`);
+        warnedFiles.add(file);
+        return null;
+      }
+      warnedFiles.delete(file);
+      raw = JSON.parse(fs.readFileSync(fd, "utf8"));
+    } finally { fs.closeSync(fd); }
+  } catch { return null; }
+  if (!raw || typeof raw !== "object") return null;
   const s = (v: unknown) => (typeof v === "string" ? v.trim() : "");
   const pageId = s(raw.pageId), pageToken = s(raw.pageToken);
-  if (!pageId || !pageToken) return null;
-  try {
-    if (!warned && process.platform !== "win32" && (fs.statSync(file).mode & 0o077)) {
-      warned = true;
-      console.warn(`[meta] ${file} can be read by other users: run chmod 600 "${file}"`);
-    }
-  } catch {}
+  const igUserId = s(raw.igUserId);
+  if (!/^[1-9]\d*$/.test(pageId) || !pageToken || (igUserId && !/^[1-9]\d*$/.test(igUserId))) return null;
   const v = s(raw.graphVersion);
-  return { pageId, pageToken, graphVersion: /^v\d+\.\d+$/.test(v) ? v : DEFAULT_VERSION, ...(s(raw.igUserId) ? { igUserId: s(raw.igUserId) } : {}) };
+  return { pageId, pageToken, graphVersion: /^v\d+\.\d+$/.test(v) ? v : DEFAULT_VERSION, ...(igUserId ? { igUserId } : {}) };
 }
 
 // The token removed from any text (Graph errors can echo the request).
@@ -53,7 +78,7 @@ export async function graph<T = any>(cfg: MetaConfig, f: Fetch, method: "GET" | 
     body = form;
   }
   let res: Response;
-  try { res = await f(url, { method, ...(body ? { body } : {}) }); }
+  try { res = await f(url, { method, redirect: "error", signal: AbortSignal.timeout(30_000), ...(body ? { body } : {}) }); }
   catch (err) { throw new GraphError(strip(cfg, `network: ${(err as Error).message}`), 0); }
   const text = await res.text();
   let json: any;
@@ -86,8 +111,13 @@ export async function checkMeta(cfg: MetaConfig, f: Fetch = fetch): Promise<stri
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && process.argv.includes("--check")) {
-  const cfg = loadMetaConfig();
-  if (!cfg) { console.error(`No usable ${metaFile()} (pageId and pageToken are required): see docs/AGENCY.md`); process.exit(1); }
+  const arg = (name: string) => { const i = process.argv.indexOf(name); return i < 0 ? undefined : process.argv[i + 1]; };
+  const root = resolveRoot({ dir: arg("--dir"), global: process.argv.includes("--global") });
+  const settings = loadSettings(root);
+  const offices = settings.offices.map((o) => o.id);
+  const id = arg("--office") ?? (offices.length === 1 ? offices[0] : "");
+  const cfg = offices.includes(id) ? officeMetaConfig(root, id, offices, !settings.multiOffice) : null;
+  if (!cfg) { console.error("No unique, usable Meta configuration for the selected office. Pass --office <id> for multiple offices. See docs/AGENCY.md."); process.exit(1); }
   for (const l of await checkMeta(cfg)) console.log(l);
 }
 
@@ -116,15 +146,16 @@ export function metaClient(cfg: MetaConfig, f: Fetch = fetch, sleep: (ms: number
   };
   const fbUrl = (id: string) => `https://www.facebook.com/${id}`;
   return {
-    async publishFacebook(post: { text: string; images: string[] }): Promise<Published> {
-      if (!post.images.length) { const r = await g<{ id: string }>("POST", `/${cfg.pageId}/feed`, { message: post.text }); return { id: r.id, url: fbUrl(r.id) }; }
-      if (post.images.length === 1) { const r = await pagePhoto(post.images[0], true, post.text); const id = r.post_id ?? r.id; return { id, url: fbUrl(id) }; }
+    async publishFacebook(post: { text: string; images: string[] }, beforePublish = () => {}): Promise<Published> {
+      if (!post.images.length) { beforePublish(); const r = await g<{ id: string }>("POST", `/${cfg.pageId}/feed`, { message: post.text }); return { id: r.id, url: fbUrl(r.id) }; }
+      if (post.images.length === 1) { beforePublish(); const r = await pagePhoto(post.images[0], true, post.text); const id = r.post_id ?? r.id; return { id, url: fbUrl(id) }; }
       const media: Array<{ media_fbid: string }> = [];
       for (const file of post.images) media.push({ media_fbid: (await pagePhoto(file, false)).id });
+      beforePublish();
       const r = await g<{ id: string }>("POST", `/${cfg.pageId}/feed`, { message: post.text, attached_media: media });
       return { id: r.id, url: fbUrl(r.id) };
     },
-    async publishInstagram(post: { text: string; images: string[] }): Promise<Published> {
+    async publishInstagram(post: { text: string; images: string[] }, beforePublish = () => {}): Promise<Published> {
       if (!cfg.igUserId) throw new Error("no igUserId in meta.json");
       if (!post.images.length) throw new Error("Instagram needs at least one image");
       const urls: string[] = [];
@@ -148,6 +179,7 @@ export function metaClient(cfg: MetaConfig, f: Fetch = fetch, sleep: (ms: number
         if (waited >= POLL_MAX) throw new Error("Instagram did not finish preparing the post within 60 s (status_code never FINISHED)");
         await sleep(POLL_MS);
       }
+      beforePublish();
       const { id } = await g<{ id: string }>("POST", `/${cfg.igUserId}/media_publish`, { creation_id: container });
       // published now: a failed link read must not fail the step (a retry would post it a second time)
       const link = await g<{ permalink?: string }>("GET", `/${id}`, { fields: "permalink" }).then((r) => r.permalink, () => undefined) ?? `https://www.instagram.com/`;
@@ -222,12 +254,14 @@ export function metaClient(cfg: MetaConfig, f: Fetch = fetch, sleep: (ms: number
     // A DM answer inside the 24-hour window (the caller checks it).
     async sendDM(t: Thread, text: string): Promise<{ id: string }> {
       const r = await g<{ message_id: string }>("POST", `/${cfg.pageId}/messages`, { recipient: { id: t.customer.id }, messaging_type: "RESPONSE", message: { text } });
-      return { id: String(r.message_id) };
+      if (!r.message_id) throw new Error("Meta did not return a message ID");
+      return { id: r.message_id };
     },
     // A reply under a comment: Facebook /{comment}/comments, Instagram /{comment}/replies.
     async replyComment(t: Thread, text: string): Promise<{ id: string }> {
       const r = await g<{ id: string }>("POST", `/${t.externalId}/${t.channel === "instagram_comment" ? "replies" : "comments"}`, { message: text });
-      return { id: String(r.id) };
+      if (!r.id) throw new Error("Meta did not return a comment ID");
+      return { id: r.id };
     },
   };
 }
@@ -242,9 +276,12 @@ export async function runPublish(client: MetaClient, p: PublishPayload, images: 
   const done: Record<string, Published> = { ...(progress as Record<string, Published>) };
   for (const platform of p.platforms) {
     if (done[platform]?.id) continue;
+    if (progress[platform] === "sending") throw new Error(`${platform}: Meta may already have published this post. Check the account before asking again.`);
     const text = p.captions[platform] ?? "";
     try {
-      const r = platform === "facebook" ? await client.publishFacebook({ text, images }) : await client.publishInstagram({ text, images });
+      const beforePublish = () => save({ [platform]: "sending" });
+      const r = platform === "facebook" ? await client.publishFacebook({ text, images }, beforePublish) : await client.publishInstagram({ text, images }, beforePublish);
+      if (!r.id) throw new Error("Meta did not return a post ID");
       done[platform] = r;
       save({ [platform]: r });
     } catch (err) { throw new Error(`${platform === "facebook" ? "Facebook" : "Instagram"}: ${(err as Error).message}`); }

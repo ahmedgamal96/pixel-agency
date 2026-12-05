@@ -9,7 +9,7 @@ import { Store } from "./store.js";
 import { Meeting } from "./meeting.js";
 import { Board, TASK_STATUSES, IDEA_STATUSES, type TaskStatus, type Task, type IdeaStatus, type Effort } from "./board.js";
 import { expandHome, ensureWorktree, loadEmployees, loadEmployee, listSkills, listProjectSkills, writeAgentFile, createEmployeeDir, archiveEmployeeDir, writeSkill, readSkill, deleteSkill, syncClaudeAgents } from "./agents.js";
-import { loadSettings, ensureProjectIgnores, configPath, readRawConfig, writeRawConfig, officeDefFromRaw, officeIdOf, absPath, displayPath, rootFromEnv, initRoot, PKG_ROOT, THEMES, type OfficeDef, type Theme } from "./config.js";
+import { loadSettings, ensureProjectIgnores, configPath, readRawConfig, writeRawConfig, officeDefFromRaw, officeIdOf, officeSecretFile, absPath, displayPath, rootFromEnv, initRoot, PKG_ROOT, THEMES, type OfficeDef, type Theme } from "./config.js";
 import { loadLocale, availableLocales, detectLocale, Translator } from "./i18n.js";
 import { initRuntime, t } from "./runtime.js";
 import crypto from "node:crypto";
@@ -18,8 +18,8 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { teamStats, validateProposal, type Proposal, type ScheduleSpec, type Change } from "./org.js";
 import { listCapabilities, applyCapabilities, metaCapabilities } from "./capabilities.js";
 import { officeToolDefs, type RequestIn } from "./office-tools.js";
-import { decide, due as dueActions, start as startAction, finish as finishAction, recover, MAX_TRIES, type Action } from "./approvals.js";
-import { loadMetaConfig, metaClient, runPublish, insightsReport, strip as stripToken, type PublishPayload, type Published, type PostRef, type InsightsReport } from "./meta.js";
+import { decide, due as dueActions, start as startAction, finish as finishAction, recover, isMetaAction, unconfirmedDelivery, UNCONFIRMED_DELIVERY, MAX_TRIES, type Action } from "./approvals.js";
+import { officeMetaConfig, metaAccount, metaClient, runPublish, insightsReport, strip as stripToken, type MetaConfig, type PublishPayload, type Published, type PostRef, type InsightsReport } from "./meta.js";
 import { mergeFetched, windowOpen, lastCustomerId, type Thread } from "./inbox.js";
 import { initSkills, skillCatalog, viewOfSkill, skillById, previewSkill, installSkill, uninstallSkill, installedIds } from "./skills.js";
 import { CATEGORIES, initIntegrations, listIntegrations, saveIntegration, checkIntegration, removeIntegration, entryOf, startOAuth, finishOAuth, addCustom, gateway, setOwnClient } from "./integrations.js";
@@ -233,7 +233,7 @@ const colleaguesOf = (o: OfficeRt) => ({
   proposeTeam: (by: Employee, items: unknown[]) => propose(o, by, items, true),
   proposals: (status?: Proposal["status"]) => loadOrg(o).proposals.filter((x) => !status || x.status === status),
   goal: () => readGoal(o),
-  capabilities: () => capabilitiesNow(),
+  capabilities: () => capabilitiesNow(o),
   request: (self: Employee, r: RequestIn) => request(o, self, r),
   inbox: () => loadInbox(o).threads,
   insights: (days: number) => insightsOf(o, days),
@@ -260,14 +260,15 @@ const saveOrg = (o: OfficeRt, doc: OrgDoc) => writeJsonAtomicSync(orgFile(o), do
 // The park note is in the office's language: it is told by the text before its first placeholder.
 const isParkNote = (text: string) => { const head = t("server.fallback.waiting", { time: "\u0000" }).split("\u0000")[0].trim(); return !!head && text.includes(head); };
 // The capability catalogue as it stands now: Chrome, and every Integration Market entry (available = connected and working).
-const capabilitiesNow = () => listCapabilities({
+const metaForOffice = (o: OfficeRt) => officeMetaConfig(R, o.def.id, settings.offices.map((d) => d.id), !settings.multiOffice);
+const capabilitiesNow = (o: OfficeRt) => listCapabilities({
   integrations: listIntegrations().map((i) => ({ id: i.id, name: i.name, connected: i.added && i.ok !== false, writes: !i.readOnly && (i.tools ? i.tools.write > 0 : true) })),
-  extra: metaCapabilities(!!loadMetaConfig()),
+  extra: metaCapabilities(!!metaForOffice(o)),
 });
 const founderOf = (o: OfficeRt) => [...o.employees.values()].find((e) => e.cfg.founder);
 const orgCtx = (o: OfficeRt, pending: Proposal[]) => ({
   employeeIds: [...o.employees.keys()], headcount: o.employees.size, max: settings.maxEmployees, pending,
-  founderId: founderOf(o)?.cfg.id, capabilities: capabilitiesNow(), knownModel: (m: string) => !!pickModel(m),
+  founderId: founderOf(o)?.cfg.id, capabilities: capabilitiesNow(o), knownModel: (m: string) => !!pickModel(m),
 });
 // One or more proposals from the founder. A team is checked as a whole (each hire counts the ones before it) and stored as one group,
 // or not at all.
@@ -368,30 +369,43 @@ if (process.env.PIXEL_OFFICE_TEST_HANDLERS === "1") {
   let runs = 0;
   registerHandler("test.echo", { capability: "test", retry: false, run: async (p) => ({ text: `echo ${(p as { text: string }).text} (run ${++runs})`, links: [] }) });
 }
-// Meta: the client is made per run from meta.json (the token never leaves this process).
+const META_ACCOUNT_CHANGED = "حساب Meta للمكتب اتغيّر أو مش متاح. اربط الحساب الصحيح واطلب موافقة جديدة.";
+function actionMetaConfig(o: OfficeRt, a: Action): MetaConfig {
+  const cfg = metaForOffice(o);
+  if (!cfg || a.account !== metaAccount(cfg)) throw new Error(META_ACCOUNT_CHANGED);
+  return cfg;
+}
+
 registerHandler("meta.publish", {
   capability: "meta.publish", retry: true,
-  run: async (payload, _o, a, save) => {
-    const cfg = loadMetaConfig();
-    if (!cfg) throw new Error("meta.json is missing (docs/AGENCY.md §10)");
-    try { return await runPublish(metaClient(cfg), payload as PublishPayload, a.preview.images, a.progress ?? {}, save); }
+  run: async (payload, o, a, save) => {
+    const cfg = actionMetaConfig(o, a);
+    try { return await runPublish(metaClient(cfg), payload as PublishPayload, a.preview.images, a.progress ?? {}, (progress) => {
+      if (Object.values(progress).includes("sending")) actionMetaConfig(o, a);
+      save(progress);
+    }); }
     catch (err) { throw new Error(stripToken(cfg, (err as Error).message)); }
   },
 });
 // ---- the inbox: DMs and comments, kept in inbox.json per office; the first holder of meta.inbox gets a task when customers write ----
-interface InboxDoc { threads: Thread[]; lastFetch?: number }
+interface InboxDoc { account?: string; threads: Thread[]; lastFetch?: number }
 const inboxFile = (o: OfficeRt) => path.join(o.store.dir, "inbox.json");
-const loadInbox = (o: OfficeRt): InboxDoc => readJsonSafe<InboxDoc>(inboxFile(o), () => ({ threads: [] }), { validate: (d) => !!d && Array.isArray((d as InboxDoc).threads), label: "inbox" });
+function loadInbox(o: OfficeRt, cfg = metaForOffice(o)): InboxDoc {
+  const account = cfg && metaAccount(cfg);
+  if (!account) return { threads: [] };
+  const doc = readJsonSafe<InboxDoc>(inboxFile(o), () => ({ threads: [] }), { validate: (d) => !!d && Array.isArray((d as InboxDoc).threads), label: "inbox" });
+  return doc.account === account ? doc : { account, threads: [] };
+}
 const saveInbox = (o: OfficeRt, doc: InboxDoc) => writeJsonAtomicSync(inboxFile(o), doc);
 const INBOX_MS = Number(process.env.PIXEL_OFFICE_INBOX_MS) > 0 ? Number(process.env.PIXEL_OFFICE_INBOX_MS) : 2 * 60e3;
 const INBOX_BACKOFF = [2, 5, 15, 30].map((m) => m * 60e3);
-const inboxState = new Map<string, { nextAt: number; fails: number; lastErrorEvent: number; running: boolean }>();
+const inboxState = new Map<string, { account: string; nextAt: number; fails: number; lastErrorEvent: number; running: boolean }>();
 const inboxHolders = (o: OfficeRt) => [...o.employees.values()].filter((e) => e.cfg.capabilities?.includes("meta.inbox")).sort((a, b) => a.cfg.id.localeCompare(b.cfg.id));
 // Posts the office published in the last 30 days (their comments are watched), from finished meta.publish requests.
-function publishedPosts(o: OfficeRt, days = 30) {
+function publishedPosts(o: OfficeRt, account: string, days = 30) {
   const since = Date.now() - days * 86400e3, out: Array<{ platform: "facebook" | "instagram"; id: string; at: number; caption: string }> = [];
   for (const a of loadActions(o).actions) {
-    if (a.kind !== "meta.publish" || !a.progress || (a.triedAt ?? a.created) < since) continue;
+    if (a.kind !== "meta.publish" || a.account !== account || !a.progress || (a.triedAt ?? a.created) < since) continue;
     for (const platform of ["facebook", "instagram"] as const) {
       const p = a.progress[platform] as Published | undefined;
       if (p?.id) out.push({ platform, id: p.id, at: a.triedAt ?? a.created, caption: (a.payload as PublishPayload).captions?.[platform] ?? "" });
@@ -400,40 +414,52 @@ function publishedPosts(o: OfficeRt, days = 30) {
   return out;
 }
 // meta_insights: the office's posts in the window, one entry per publish request; cached an hour per office.
-const insightsCache = new Map<string, Map<string, { at: number; report: InsightsReport }>>();
+const insightsCache = new Map<string, { account: string; reports: Map<string, { at: number; report: InsightsReport }> }>();
 async function insightsOf(o: OfficeRt, days: number): Promise<InsightsReport> {
-  const cfg = loadMetaConfig();
-  if (!cfg) throw new Error("meta.json is missing (docs/AGENCY.md §10)");
+  const cfg = metaForOffice(o);
+  if (!cfg) throw new Error(META_ACCOUNT_CHANGED);
+  const account = metaAccount(cfg);
   const since = Date.now() - days * 86400e3, posts: PostRef[] = [];
   for (const a of loadActions(o).actions) {
-    if (a.kind !== "meta.publish" || !a.progress || (a.triedAt ?? a.created) < since) continue;
+    if (a.kind !== "meta.publish" || a.account !== account || !a.progress || (a.triedAt ?? a.created) < since) continue;
     const fb = (a.progress.facebook as Published | undefined)?.id, ig = (a.progress.instagram as Published | undefined)?.id;
     if (!fb && !ig) continue;
     const c = (a.payload as PublishPayload).captions ?? {};
     posts.push({ action: a.id, at: a.triedAt ?? a.created, caption: c.facebook ?? c.instagram ?? "", ...(fb ? { facebookId: fb } : {}), ...(ig ? { instagramId: ig } : {}) });
   }
-  const cache = insightsCache.get(o.def.id) ?? new Map();
-  insightsCache.set(o.def.id, cache);
-  try { return await insightsReport(metaClient(cfg), posts, days, Date.now(), cache); }
+  const previous = insightsCache.get(o.def.id);
+  const reports = previous?.account === account ? previous.reports : new Map();
+  insightsCache.set(o.def.id, { account, reports });
+  try {
+    const report = await insightsReport(metaClient(cfg), posts, days, Date.now(), reports);
+    const current = metaForOffice(o);
+    if (!current || metaAccount(current) !== account) throw new Error(META_ACCOUNT_CHANGED);
+    return report;
+  }
   catch (err) { throw new Error(stripToken(cfg, (err as Error).message)); }
 }
 async function checkInbox(o: OfficeRt) {
-  const cfg = loadMetaConfig();
+  const cfg = metaForOffice(o);
   const holders = inboxHolders(o);
   if (!cfg || !holders.length) return;
-  const st = inboxState.get(o.def.id) ?? { nextAt: 0, fails: 0, lastErrorEvent: 0, running: false };
+  const account = metaAccount(cfg);
+  const previous = inboxState.get(o.def.id);
+  if (previous?.running) return;
+  const st = previous?.account === account ? previous : { account, nextAt: 0, fails: 0, lastErrorEvent: 0, running: false };
   inboxState.set(o.def.id, st);
   const now = Date.now();
   if (st.running || now < st.nextAt) return;
   st.running = true;
   try {
-    const doc = loadInbox(o);
+    const doc = loadInbox(o, cfg);
     const since = doc.lastFetch ? doc.lastFetch - 10 * 60e3 : now - 7 * 86400e3;
     const c = metaClient(cfg);
-    const fetched = [...await c.fetchDMs(since), ...await c.fetchComments(publishedPosts(o).map(({ platform, id }) => ({ platform, id })), since)];
-    const cur = loadInbox(o); // a reply may have been stored meanwhile
+    const fetched = [...await c.fetchDMs(since), ...await c.fetchComments(publishedPosts(o, account).map(({ platform, id }) => ({ platform, id })), since)];
+    const current = metaForOffice(o);
+    if (!current || metaAccount(current) !== account) return;
+    const cur = loadInbox(o, cfg); // a reply may have been stored meanwhile
     const r = mergeFetched(cur.threads, fetched, now);
-    saveInbox(o, { threads: r.threads, lastFetch: now });
+    saveInbox(o, { account, threads: r.threads, lastFetch: now });
     st.fails = 0;
     st.nextAt = now + INBOX_MS;
     if (r.newCustomerMessages > 0) {
@@ -458,36 +484,62 @@ async function checkInbox(o: OfficeRt) {
 }
 registerHandler("meta.reply", {
   capability: "meta.inbox", retry: false,
-  precheck: (payload, o) => {
+  precheck: (payload, o, a) => {
     const p = payload as { thread: string; basedOn: string };
     const th = loadInbox(o).threads.find((x) => x.id === p.thread);
     if (!th) return t("server.meta.noThread", { thread: p.thread });
     if (lastCustomerId(th) !== p.basedOn) return t("server.meta.stale", { name: th.customer.name });
     if (!windowOpen(th, Date.now())) return t("server.meta.expired", { name: th.customer.name });
+    if (th.status !== "open") return "المحادثة اترد عليها أو اتقفلت بالفعل.";
+    if (loadActions(o).actions.some((other) => {
+      if (other.id === a.id || other.kind !== a.kind || other.account !== a.account || !other.progress?.reply) return false;
+      const reply = other.payload as typeof p;
+      return reply.thread === p.thread && reply.basedOn === p.basedOn;
+    })) return "فيه رد اتبعت أو في انتظار تأكيد Meta على نفس رسالة العميل.";
     return undefined;
   },
-  run: async (payload, o) => {
-    const p = payload as { thread: string; text: string };
-    const cfg = loadMetaConfig();
-    if (!cfg) throw new Error("meta.json is missing (docs/AGENCY.md §10)");
-    const th = loadInbox(o).threads.find((x) => x.id === p.thread);
+  run: async (payload, o, a, save) => {
+    const p = payload as { thread: string; text: string; basedOn: string };
+    const cfg = actionMetaConfig(o, a);
+    const th = loadInbox(o, cfg).threads.find((x) => x.id === p.thread);
     if (!th) throw new Error(t("server.meta.noThread", { thread: p.thread }));
+    save({ reply: "sending" });
     let sent: { id: string };
     try { sent = th.channel === "messenger" || th.channel === "instagram_dm" ? await metaClient(cfg).sendDM(th, p.text) : await metaClient(cfg).replyComment(th, p.text); }
     catch (err) { throw new Error(stripToken(cfg, (err as Error).message)); }
-    const doc = loadInbox(o);
-    const cur = doc.threads.find((x) => x.id === p.thread);
-    if (cur) { cur.messages.push({ id: sent.id, from: "page", text: p.text, at: Date.now() }); cur.status = "answered"; cur.updated = Date.now(); saveInbox(o, doc); }
-    return { text: t("server.meta.sent", { name: th.customer.name }), links: [] };
+    const text = t("server.meta.sent", { name: th.customer.name });
+    save({ reply: { id: sent.id, text } });
+    try {
+      const current = metaForOffice(o);
+      if (current && metaAccount(current) === a.account) {
+        const doc = loadInbox(o, current);
+        const cur = doc.threads.find((x) => x.id === p.thread);
+        if (cur && !cur.messages.some((m) => m.id === sent.id)) {
+          cur.messages.push({ id: sent.id, from: "page", text: p.text, at: Date.now() });
+          if (lastCustomerId(cur) === p.basedOn) cur.status = "answered";
+          cur.updated = Date.now();
+          saveInbox(o, doc);
+        }
+      }
+    } catch (err) { console.warn("[inbox] Could not update the local inbox after a confirmed reply", (err as Error).message); }
+    return { text, links: [] };
   },
 });
 interface ActionsDoc { next: number; actions: Action[] }
 const actionsFile = (o: OfficeRt) => path.join(o.store.dir, "actions.json");
-const loadActions = (o: OfficeRt): ActionsDoc => readJsonSafe<ActionsDoc>(actionsFile(o), () => ({ next: 1, actions: [] }),
-  { validate: (d) => !!d && typeof (d as ActionsDoc).next === "number" && Array.isArray((d as ActionsDoc).actions), label: "actions" });
+function loadActions(o: OfficeRt): ActionsDoc {
+  const file = actionsFile(o);
+  try {
+    const doc: ActionsDoc = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (Number.isSafeInteger(doc?.next) && doc.next > 0 && Array.isArray(doc.actions)) return doc;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT" && !fs.existsSync(`${file}.bak`)) return { next: 1, actions: [] };
+  }
+  // Restoring an older snapshot could erase a marker for a write Meta already accepted.
+  throw new Error("actions.json is missing or unreadable. Check Meta before recovering the action log.");
+}
 function saveActions(o: OfficeRt, doc: ActionsDoc) {
-  writeJsonAtomicSync(actionsFile(o), doc);
-  broadcast({ type: "actions", office: o.def.id, actions: doc.actions.slice(-100) });
+  writeJsonAtomicSync(actionsFile(o), doc, { backup: false });
 }
 function updateAction(o: OfficeRt, id: number, fn: (a: Action) => Action): Action | undefined {
   const doc = loadActions(o);
@@ -519,6 +571,9 @@ function request(o: OfficeRt, self: Employee, r: RequestIn): { ok: true; id: num
     if (!h || h.capability !== r.capability) return { ok: false, error: t("server.actions.unknownKind", { kind: r.kind }) };
     if (!self.cfg.capabilities?.includes(r.capability)) return { ok: false, error: t("server.actions.noCapability", { capability: r.capability }) }; // Review Focus 5
   }
+  const cfg = isMetaAction(r) ? metaForOffice(o) : null;
+  if (isMetaAction(r) && !cfg) return { ok: false, error: META_ACCOUNT_CHANGED };
+  if (r.preview.text.length > 20_000) return { ok: false, error: "Approval preview is too long. Shorten the request before submitting it." };
   const summary = clean(r.summary, 300).replace(/\s+/g, " ");
   if (!summary) return { ok: false, error: "a summary is required" };
   const doc = loadActions(o);
@@ -535,7 +590,9 @@ function request(o: OfficeRt, self: Employee, r: RequestIn): { ok: true; id: num
   const dir = path.join(o.store.dir, "action-images");
   if (found.length) fs.mkdirSync(dir, { recursive: true });
   const images = found.map((x, n) => { const f = path.join(dir, `${doc.next}-${n}${x.ext}`); fs.writeFileSync(f, x.data); return f; });
-  const a: Action = { id: doc.next, by: self.cfg.id, capability: r.capability, kind: r.kind, summary, preview: { text: clean(r.preview.text, 20000), images }, payload: r.payload,
+  const a: Action = { id: doc.next, by: self.cfg.id, capability: r.capability, kind: r.kind, summary, preview: { text: r.preview.text, images }, payload: r.payload,
+    approvalRef: crypto.randomBytes(12).toString("hex"),
+    ...(cfg ? { account: metaAccount(cfg) } : {}),
     ...(r.at !== undefined ? { at: r.at } : {}), status: "pending", created: Date.now(), tries: 0, retry: r.kind !== "manual" && !!handlers.get(r.kind)?.retry };
   saveActions(o, { next: doc.next + 1, actions: [...doc.actions, a] });
   logEvent(o, { kind: "action_requested", emp: self.cfg.id, empName: self.cfg.name, by: self.cfg.id, data: { id: a.id, action: a.kind } });
@@ -562,18 +619,28 @@ async function runAction(o: OfficeRt, id: number) {
   if (cur.kind === "manual") { const a = updateAction(o, id, (x) => finishAction(startAction(x, now), { ok: true, text: "", links: [] }, now)); if (a) reportBack(o, a); return; }
   const h = handlers.get(cur.kind);
   const fail = (error: string, final: boolean) => {
-    const a = updateAction(o, id, (x) => ({ ...finishAction(x, { ok: false, error }, Date.now()), ...(final ? { tries: Math.max(x.tries, MAX_TRIES) } : {}) }));
+    const a = updateAction(o, id, (x) => {
+      const uncertain = unconfirmedDelivery(x);
+      return { ...finishAction(x, { ok: false, error: uncertain ? `${UNCONFIRMED_DELIVERY}\n${error}` : error }, Date.now()), ...(final || uncertain ? { retry: false } : {}) };
+    });
     if (!a) return;
     logEvent(o, { kind: "action_failed", emp: a.by, by: "system", data: { id: a.id, action: a.kind, error } });
     // a request that will be tried again says so only when it gives up
-    if (final || !h?.retry || a.tries >= MAX_TRIES) reportBack(o, a);
+    if (a.retry === false || !h?.retry || a.tries >= MAX_TRIES) reportBack(o, a);
   };
   if (!h) return fail(t("server.actions.unknownKind", { kind: cur.kind }), true);
+  if (isMetaAction(cur)) {
+    try { actionMetaConfig(o, cur); } catch { return fail(META_ACCOUNT_CHANGED, true); }
+    const owner = o.employees.get(cur.by);
+    if (!owner?.cfg.capabilities?.includes(h.capability)) return fail(t("server.actions.noCapability", { capability: h.capability }), true);
+  }
   const stop = h.precheck?.(cur.payload, o, cur);
   if (stop) return fail(stop, true);
   const running = updateAction(o, id, (x) => startAction(x, now))!;
   try {
-    const r = await h.run(running.payload, o, running, (progress) => { updateAction(o, id, (x) => ({ ...x, progress: { ...(x.progress ?? {}), ...progress } })); });
+    const r = await h.run(running.payload, o, running, (progress) => {
+      if (!updateAction(o, id, (x) => ({ ...x, progress: { ...(x.progress ?? {}), ...progress } }))) throw new Error("Could not save delivery progress");
+    });
     const a = updateAction(o, id, (x) => finishAction(x, { ok: true, text: r.text, links: r.links }, Date.now()));
     if (a) { logEvent(o, { kind: "action_done", emp: a.by, by: "system", data: { id: a.id, action: a.kind } }); reportBack(o, a); }
   } catch (err) { fail(err instanceof Error ? err.message : String(err), false); }
@@ -588,10 +655,14 @@ function runDue(o: OfficeRt) {
     void runAction(o, a.id).catch((err) => console.error(`[actions] #${a.id}: ${err instanceof Error ? err.message : err}`)).finally(() => runningNow.delete(key));
   }
 }
-// After a restart: a request left running goes back to approved; its handler skips the steps its progress shows as done.
 function recoverActions(o: OfficeRt) {
   const doc = loadActions(o);
-  if (doc.actions.some((a) => a.status === "running")) saveActions(o, { ...doc, actions: recover(doc.actions) });
+  if (!doc.actions.some((a) => a.status === "running")) return;
+  const actions = recover(doc.actions);
+  saveActions(o, { ...doc, actions });
+  for (let i = 0; i < actions.length; i++) {
+    if (doc.actions[i].status === "running" && (actions[i].status === "failed" || actions[i].status === "done")) reportBack(o, actions[i]);
+  }
 }
 function decideAction(o: OfficeRt, id: number, to: "approved" | "rejected" | "sent_back", note?: string): { ok: true; a: Action } | { ok: false; status: number; error: string } {
   const doc = loadActions(o);
@@ -936,7 +1007,7 @@ function openOffice(def: OfficeDef): OfficeRt {
   board.on("status", safe("progress", (k: Task, prev: TaskStatus) => { if (k.status === "done" && prev !== "done") o.progress.award(k); }));
   o.progress.on("change", safe("progress change", () => broadcast({ type: "progress", office: def.id, progress: o.progress.state() })));
   for (const e of employees.values()) e.setColleagues(colleaguesOf(o));
-  recoverActions(o);
+  safe(`action recovery of ${def.id}`, () => recoverActions(o))();
   return o;
 }
 // A brand-new office gets three sample employees so the first screen isn't empty (PIXEL_OFFICE_SAMPLES=0 disables).
@@ -1799,7 +1870,29 @@ r.post("/org/groups/:group/reject", (req: OReq, res) => {
   noteToFounder(o, list, note);
   res.json({ rejected: list.map((p) => p.id) });
 });
-// The approval gate: Ahmed's answers (the bot and the UI), and the images shown with a request.
+// The local API otherwise trusts local programs. Approval data and decisions need the selected office's own credential.
+function approvalKey(officeId: string): string | undefined {
+  try {
+    const f = officeSecretFile(R, officeId, "approvals", "key");
+    const fd = fs.openSync(f, "r");
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.size > 66 || (process.platform !== "win32" && (st.mode & 0o077))) return;
+      const key = fs.readFileSync(fd, "utf8").trim();
+      return /^[a-f0-9]{64}$/i.test(key) ? key.toLowerCase() : undefined;
+    } finally { fs.closeSync(fd); }
+  } catch { return; }
+}
+r.use("/actions", (req: OReq, res, next) => {
+  const o = officeOf(req);
+  if (!o) { res.status(404).json({ error: t("server.notFound") }); return; }
+  const key = approvalKey(o.def.id);
+  const bearer = /^Bearer ([a-f0-9]{64})$/i.exec(req.get("authorization") ?? "")?.[1];
+  if (!key || !bearer || !crypto.timingSafeEqual(Buffer.from(key, "hex"), Buffer.from(bearer, "hex")) || settings.offices.some((d) => d.id !== o.def.id && approvalKey(d.id) === key)) {
+    res.status(403).json({ error: "This office's approval credential is required." }); return;
+  }
+  next();
+});
 r.get("/actions", (req: OReq, res) => {
   const o = officeOf(req);
   if (!o) return res.status(404).json({ error: t("server.notFound") });
@@ -1832,7 +1925,7 @@ r.get("/actions/:id/image/:n", (req: OReq, res) => {
 r.get("/capabilities", (req: OReq, res) => {
   const o = officeOf(req);
   if (!o) return res.status(404).json({ error: t("server.notFound") });
-  res.json(capabilitiesNow());
+  res.json(capabilitiesNow(o));
 });
 // the Phase 2 addresses, for one release
 r.all(/^\/hr\/proposals(.*)$/, (req: OReq, res) => res.redirect(308, req.originalUrl.replace("/hr/proposals", "/org/proposals")));

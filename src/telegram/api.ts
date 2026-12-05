@@ -41,12 +41,15 @@ async function json<T>(res: Response): Promise<T> {
   return (await res.json()) as T;
 }
 
-export function officeClient(base: string, office?: string): OfficeClient {
+export function officeClient(base: string, office?: string, approvalKey?: string): OfficeClient {
   let id = office;
   const officeId = async () => (id ??= (await json<Array<{ id: string }>>(await fetch(`${base}/api/offices`)))[0]?.id);
   const url = async (p: string) => `${base}/api/offices/${encodeURIComponent((await officeId()) ?? "")}${p}`;
-  const send = async <T>(method: string, p: string, body?: unknown) =>
-    json<T>(await fetch(await url(p), { method, headers: body ? { "content-type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined }));
+  const approvalHeaders = approvalKey ? { authorization: `Bearer ${approvalKey}` } : undefined;
+  const send = async <T>(method: string, p: string, body?: unknown) => {
+    const headers = { ...(body ? { "content-type": "application/json" } : {}), ...(p.startsWith("/actions") ? approvalHeaders : undefined) };
+    return json<T>(await fetch(await url(p), { method, headers, redirect: "error", body: body ? JSON.stringify(body) : undefined }));
+  };
   return {
     employees: async () => (await send<Array<Member>>("GET", "/employees"))
       .map((e) => ({ id: e.id, name: e.name, department: e.department ?? null, role: e.role, model: e.model ?? null, capabilities: e.capabilities ?? [] })),
@@ -65,7 +68,7 @@ export function officeClient(base: string, office?: string): OfficeClient {
     setGoal: (text) => send("PUT", "/company/goal", { text }),
     actions: (status) => send("GET", `/actions${status ? `?status=${encodeURIComponent(status)}` : ""}`),
     actionImage: async (aid, n) => {
-      const res = await fetch(await url(`/actions/${aid}/image/${n}`));
+      const res = await fetch(await url(`/actions/${aid}/image/${n}`), { headers: approvalHeaders, redirect: "error", signal: AbortSignal.timeout(15_000) });
       if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
       const type = res.headers.get("content-type") ?? "";
       return { data: Buffer.from(await res.arrayBuffer()), name: `image${n}.${/png/.test(type) ? "png" : /webp/.test(type) ? "webp" : "jpg"}` };

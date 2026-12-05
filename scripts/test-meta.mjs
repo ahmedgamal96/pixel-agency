@@ -148,12 +148,35 @@ function graphFor({ igFails = false, pollsBeforeFinished = 2, permalinkFails = f
 // stays), and is due once; an `at` in the past is due at once
 {
   const { recover, due } = await import(path.join(dist, "approvals.js"));
-  const a = { id: 1, by: "s", capability: "meta.publish", kind: "meta.publish", summary: "p", preview: { text: "", images: [] }, payload: {}, status: "running", created: 1, tries: 1, triedAt: 5, progress: { facebook: { id: "111_1" } } };
+  const a = { id: 1, by: "s", capability: "meta.publish", kind: "meta.publish", account: "111:222", summary: "p", preview: { text: "", images: [] }, payload: {}, status: "running", created: 1, tries: 1, triedAt: 5, progress: { facebook: { id: "111_1" } } };
   const [b] = recover([a]);
   assert.equal(b.status, "approved");
   assert.deepEqual(b.progress, a.progress);
   assert.deepEqual(due([b], 10, new Set(["meta.publish"])).map((x) => x.id), [1]);
   assert.deepEqual(due([{ ...b, at: 9 }], 10, new Set()).map((x) => x.id), [1]);
+  const pendingReply = { ...a, kind: "meta.reply", retry: false, progress: { reply: "sending" } };
+  const confirmedReply = { ...pendingReply, progress: { reply: { id: "msg-1", text: "sent" } } };
+  const [uncertain, reply, confirmed, old] = recover([{ ...a, progress: { instagram: "sending" } }, pendingReply, confirmedReply, { ...a, account: undefined }]);
+  assert.equal(uncertain.retry, false);
+  assert.equal(uncertain.status, "failed");
+  assert.equal(reply.status, "failed");
+  assert.equal(confirmed.status, "done");
+  assert.equal(old.status, "failed", "old running actions have no write marker or account binding");
+  assert.deepEqual(due([uncertain, reply], 1e10, new Set(["meta.publish", "meta.reply"])), []);
+}
+// A provider accepted the post, but saving its receipt failed. Keep the marker and never make a second public write.
+{
+  const g = graphFor();
+  const payload = { platforms: ["facebook"], captions: { facebook: "One post" } };
+  let progress = {};
+  const client = meta.metaClient(cfg, g.f, noSleep);
+  await assert.rejects(meta.runPublish(client, payload, [], progress, (step) => {
+    if (step.facebook !== "sending") throw new Error("local checkpoint failed");
+    progress = { ...progress, ...step };
+  }), /checkpoint failed/);
+  assert.deepEqual(progress, { facebook: "sending" });
+  await assert.rejects(meta.runPublish(client, payload, [], progress, () => {}), /already have published/);
+  assert.equal(g.calls.filter((x) => x.method === "POST" && x.path === "/111/feed").length, 1);
 }
 // the capability: available only with a usable meta.json
 {
@@ -164,7 +187,7 @@ function graphFor({ igFails = false, pollsBeforeFinished = 2, permalinkFails = f
   assert.equal(on.available, true);
   const off = metaCapabilities(false).find((c) => c.id === "meta.publish");
   assert.equal(off.available, false);
-  assert.match(off.why, /meta\.json/);
+  assert.match(off.why, /meta\/<office-id>\.json/);
 }
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log("meta publish ok");

@@ -66,6 +66,7 @@ console.log("approvals model ok");
   const { startOffice } = await import("./office-harness.mjs");
   const off = await startOffice({
     employees: { s: "capabilities: test, meta.publish\n", n: "" },
+    files: { "meta/main.json": JSON.stringify({ pageId: "111", igUserId: "222", pageToken: "fake" }) },
     env: { PIXEL_OFFICE_TEST_HANDLERS: "1", PIXEL_OFFICE_TICK_MS: "300" },
   });
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -83,6 +84,8 @@ console.log("approvals model ok");
     assert.equal(pending.length, 1);
     assert.deepEqual([pending[0].by, pending[0].kind, pending[0].capability], ["s", "test.echo", "test"]);
     const id = pending[0].id;
+    assert.equal((await fetch(`${off.O}/actions`)).status, 403, "requests are visible only to the office approver");
+    assert.equal((await fetch(`${off.O}/actions/${id}/approve`, { method: "POST" })).status, 403, "no unauthenticated approval");
     // approve → runs once, the employee is told the result
     assert.equal((await post(`/actions/${id}/approve`, {})).status, 200);
     const done = await until("done", async () => (await get("/actions")).find((a) => a.id === id && a.status === "done"));
@@ -122,14 +125,15 @@ console.log("approvals model ok");
     fs.writeFileSync(path.join(home, "work", "s", "pic.png"), Buffer.from([137, 80, 78, 71, 1, 2, 3]));
     assert.equal((await call("s", "request_approval", { summary: "With a picture", details: "x", images: ["pic.png"] })).isError, false);
     const pic = (await get("/actions?status=pending")).find((a) => a.summary === "With a picture");
-    const img = await fetch(`${off.O}/actions/${pic.id}/image/0`);
+    assert.equal((await fetch(`${off.O}/actions/${pic.id}/image/0`)).status, 403, "preview images need the approval key");
+    const img = await fetch(`${off.O}/actions/${pic.id}/image/0`, { headers: off.approvalHeaders });
     assert.equal(img.status, 200);
     assert.equal(Buffer.from(await img.arrayBuffer()).length, 7);
-    assert.equal((await fetch(`${off.O}/actions/${pic.id}/image/5`)).status, 404);
+    assert.equal((await fetch(`${off.O}/actions/${pic.id}/image/5`, { headers: off.approvalHeaders })).status, 404);
     // Final review: what Ahmed saw is what runs: the image is kept as it was when asked, even if the file changes after
     assert.ok(!pic.preview.images[0].startsWith(path.join(fs.realpathSync(home), "work")), "a copy, not the employee's file");
     fs.writeFileSync(path.join(home, "work", "s", "pic.png"), Buffer.from([137, 80, 78, 71, 9, 9, 9, 9, 9, 9]));
-    assert.equal(Buffer.from(await (await fetch(`${off.O}/actions/${pic.id}/image/0`)).arrayBuffer()).length, 7, "still the approved bytes");
+    assert.equal(Buffer.from(await (await fetch(`${off.O}/actions/${pic.id}/image/0`, { headers: off.approvalHeaders })).arrayBuffer()).length, 7, "still the approved bytes");
     // Final review: only real images, so no file with the token (or any other file) can be served or sent to Telegram
     fs.writeFileSync(path.join(home, "work", "s", "meta.json"), JSON.stringify({ pageId: "1", pageToken: "SECRET-TOKEN" }));
     fs.writeFileSync(path.join(home, "work", "s", "token.png"), JSON.stringify({ pageToken: "SECRET-TOKEN" }));
@@ -149,6 +153,7 @@ console.log("approvals model ok");
     assert.equal(pub.isError, false, pub.text);
     const pa = (await get("/actions?status=pending")).find((a) => a.kind === "meta.publish");
     assert.equal(pa.capability, "meta.publish");
+    assert.equal(pa.account, "111:222");
     assert.equal(pa.at, new Date(2030, 0, 2, 10, 30).getTime());
     assert.match(pa.preview.text, /Weekend offer #ig/);
     assert.equal(pa.preview.images.length, 1);
@@ -162,6 +167,78 @@ console.log("approvals model ok");
   finally { await off.stop(); }
 }
 console.log("approvals office ok");
+
+// Real office routes with a local Graph double and the Telegram bot's approval handler.
+{
+  const fs = (await import("node:fs")).default;
+  const http = await import("node:http");
+  const { startOffice, sleep } = await import("./office-harness.mjs");
+  const { officeClient } = await import("../dist/telegram/api.js");
+  const { syncActions, handleUpdate } = await import("../dist/telegram/bot.js");
+  const calls = [];
+  const graph = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    calls.push({ url: req.url, body: new URLSearchParams(body) });
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ id: "111_01" }));
+  });
+  await new Promise((resolve) => graph.listen(0, "127.0.0.1", resolve));
+  let off;
+  try {
+    const key = "a".repeat(64), keyB = "b".repeat(64);
+    const config = (pageId) => JSON.stringify({ pageId, pageToken: `fake-${pageId}` });
+    off = await startOffice({
+      employees: { publisher: "capabilities: meta.publish\n" },
+      config: { offices: [{ id: "a", employeesDir: "employees" }, { id: "b" }] },
+      files: { "meta.json": config("999"), "meta/a.json": config("111"), "approvals/a.key": key, "approvals/b.key": keyB },
+      env: { PIXEL_OFFICE_GRAPH_BASE: `http://127.0.0.1:${graph.address().port}` },
+    });
+    const base = new URL(off.api).origin;
+    const clientA = officeClient(base, "a", key), clientB = officeClient(base, "b", keyB);
+    const canPublish = async (client) => (await client.capabilities()).find((c) => c.id === "meta.publish").available;
+    assert.equal(await canPublish(clientA), true);
+    assert.equal(await canPublish(clientB), false, "the other office never inherits the old shared configuration");
+    await assert.rejects(officeClient(base, "b", key).actions(), /403/);
+    fs.writeFileSync(path.join(off.home, "meta/b.json"), config("222"), { mode: 0o600 });
+    assert.equal(await canPublish(clientB), true);
+
+    const propose = (caption) => off.call("publisher", "meta_publish", { platforms: ["facebook"], caption });
+    assert.equal((await propose("approved on A")).isError, false);
+    const [first] = await clientA.actions("pending");
+    assert.deepEqual(await clientB.actions("pending"), []);
+    const messages = [];
+    const deps = { office: clientA, chatId: "42", now: () => new Date(), tg: {
+      send: async (text, buttons) => { messages.push({ text, buttons }); return { message_id: messages.length }; },
+      answer: async () => {}, edit: async () => {},
+    } };
+    await syncActions(deps, [first], await clientA.employees(), await clientA.capabilities());
+    assert.match(messages[0].text, /Facebook: 111/);
+    const callback = { update_id: 1, callback_query: { id: "approve", message: { message_id: 1, chat: { id: 42 } }, data: messages[0].buttons[0].data } };
+    await handleUpdate(callback, deps);
+    for (let i = 0; i < 40 && !(await clientA.actions("done")).length; i++) await sleep(100);
+    assert.equal((await clientA.actions("done"))[0]?.result.links[0], "https://www.facebook.com/111_01");
+    await handleUpdate(callback, deps);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].url, /\/111\/feed$/);
+    assert.equal(calls[0].body.get("access_token"), "fake-111");
+    assert.equal(calls[0].body.get("message"), "approved on A");
+
+    assert.equal((await propose("must never go to a different client")).isError, false);
+    const [old] = await clientA.actions("pending");
+    fs.writeFileSync(path.join(off.home, "meta/a.json"), config("333"));
+    await clientA.approveAction(old.id);
+    assert.equal((await clientA.actions("failed"))[0]?.id, old.id);
+    assert.equal(calls.length, 1, "a changed account cannot inherit the old approval");
+    fs.writeFileSync(path.join(off.home, "meta/b.json"), config("333"));
+    assert.equal(await canPublish(clientA), false, "duplicate account ownership is refused");
+    assert.equal(await canPublish(clientB), false);
+  } finally {
+    if (off) await off.stop();
+    await new Promise((resolve) => graph.close(resolve));
+  }
+}
+console.log("approvals multi-office delivery ok");
 
 // Final review: the founder can give a Meta capability (proposal → approval), and switching Chrome keeps it
 {

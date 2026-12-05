@@ -7,6 +7,8 @@ export interface Action {
   id: number; by: string; capability: string; kind: string; summary: string;
   preview: { text: string; images: string[] };
   payload: unknown;
+  account?: string;     // Page and Instagram account selected when the Meta request was created
+  approvalRef?: string; // distinguishes approval buttons across offices and reused request numbers
   at?: number;           // run no earlier than this (a scheduled publish)
   status: ActionStatus;
   created: number; decided?: number;
@@ -20,6 +22,15 @@ export interface Action {
 
 export const MAX_TRIES = 3;
 export const RETRY_AFTER = 10 * 60e3;
+export const UNCONFIRMED_DELIVERY = "نتيجة التنفيذ مش مؤكدة. راجع الحساب على Meta قبل ما تطلب الإجراء تاني.";
+
+export function unconfirmedDelivery(a: Action): boolean {
+  return Object.values(a.progress ?? {}).includes("sending") || (isMetaAction(a) && !a.account && a.status === "running");
+}
+
+export function isMetaAction(a: Pick<Action, "kind">): boolean {
+  return a.kind === "meta.publish" || a.kind === "meta.reply";
+}
 
 // Ahmed's answer: only a pending request can be decided, and only once.
 export function decide(a: Action, to: "approved" | "rejected" | "sent_back", now: number, note?: string): Action | { error: "already decided" } {
@@ -31,7 +42,7 @@ export function decide(a: Action, to: "approved" | "rejected" | "sent_back", now
 export function due(actions: Action[], now: number, retryKinds: Set<string>): Action[] {
   return actions.filter((a) =>
     (a.status === "approved" && (a.at === undefined || a.at <= now)) ||
-    (a.status === "failed" && retryKinds.has(a.kind) && a.tries < MAX_TRIES && now - (a.triedAt ?? 0) >= RETRY_AFTER));
+    (a.status === "failed" && a.retry !== false && retryKinds.has(a.kind) && !unconfirmedDelivery(a) && a.tries < MAX_TRIES && now - (a.triedAt ?? 0) >= RETRY_AFTER));
 }
 
 // Marked before the handler runs: a second tick, or a second approval, finds it running.
@@ -44,8 +55,14 @@ export function finish(a: Action, r: { ok: true; text: string; links: string[] }
   return { ...a, status: "failed", error: r.error, triedAt: now };
 }
 
-// After a restart: a request left running goes back to approved, that try not counted; its progress stays, so the handler skips
-// the steps already done.
+// Resume only work whose public writes are known. A transport failure and a crash can both hide an accepted write.
 export function recover(actions: Action[]): Action[] {
-  return actions.map((a) => (a.status === "running" ? { ...a, status: "approved" as const, tries: Math.max(0, a.tries - 1) } : a));
+  return actions.map((a) => {
+    if (a.status !== "running") return a;
+    if (unconfirmedDelivery(a)) return { ...a, status: "failed", retry: false, error: UNCONFIRMED_DELIVERY };
+    const reply = a.kind === "meta.reply" ? a.progress?.reply as { id?: string; text?: string } | undefined : undefined;
+    if (reply?.id && reply.text) return finish(a, { ok: true, text: reply.text, links: [] }, a.triedAt ?? a.created);
+    if (a.retry === false) return { ...a, status: "failed", error: "السيرفر وقف قبل ما الطلب يخلص. اعمل طلب جديد لو الإجراء لسه مطلوب." };
+    return { ...a, status: "approved", tries: Math.max(0, a.tries - 1) };
+  });
 }

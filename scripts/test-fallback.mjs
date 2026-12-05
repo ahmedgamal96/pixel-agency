@@ -153,6 +153,28 @@ async function thrownLimit(fallbackModel) {
   assert.equal(r.task.status, "blocked", "thrown limit, no fallback: parked");
   assert.equal(typeof r.task.limitWaitUntil, "number");
 }
+// The SDK's structured Claude subscription rejection makes an otherwise generic 429 switch to Codex.
+{
+  const dir = fs.mkdtempSync(path.join(home, "claude-limit-"));
+  const board = new Board(dir);
+  const e = new Employee({ id: "e1", officeId: "o1", name: "Test", role: "dev", color: "#fff", look: {}, systemPrompt: "-", cwd: dir, model: "claude-opus-5-5", fallbackModel: "gpt-5" }, new Store(dir));
+  e.setColleagues({ list: () => [e], board: () => board, launch: () => "started", discoveryBlock: () => undefined, autoMoveBlock: () => undefined, countDiscovery() {}, capBlock: () => undefined, mcpUrl: () => "http://127.0.0.1:1/mcp" });
+  const start = e.start.bind(e);
+  e.start = (key) => {
+    if (e.engine !== "claude") return start(key);
+    e.runningFor = key;
+    e.handle({ type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "five_hour", resetsAt: Math.floor(Date.now() / 1000) + 3600 } }, key);
+    e.handle({ type: "result", subtype: "error_during_execution", is_error: true, duration_ms: 1, errors: ["429 Too Many Requests"] }, key);
+  };
+  const k = board.addTask("e1", "Quota test", "Reply", "user");
+  e.startTask(k.id);
+  try {
+    for (let i = 0; i < 30 && !e.history.some((m) => m.role === "assistant" && m.text === "ok"); i++) await sleep(100);
+    assert.equal(board.tasks[0].model, "gpt-5");
+    assert.equal(board.tasks[0].switches, 1);
+    assert.ok(e.history.some((m) => m.role === "assistant" && m.text === "ok"));
+  } finally { await e.dispose(); }
+}
 // Codex that dies with the limit only on stderr (no JSON event): the runner passes the stderr line on as the turn's error
 {
   const real = fs.readFileSync(path.join(bin, "codex"), "utf8");
