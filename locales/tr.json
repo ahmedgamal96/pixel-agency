@@ -382,6 +382,25 @@
       "alreadyDecided": "#{id} numaralı öneri zaten karara bağlandı.",
       "cap": "Ekip {max} çalışan sınırında.",
       "targetGone": "{id} artık ekipte değil."
+    },
+    "content": {
+      "deptOnly": "Bu aracı yalnızca içerik departmanı kullanabilir.",
+      "listDesc": "Yalnızca içerik departmanı. İçerik takvimi: zamanı, platformları, durumu ve son notuyla gönderiler.",
+      "createDesc": "Yalnızca içerik departmanı. Takvime taslak olarak bir gönderi ekle. Platformlar: facebook, instagram, tiktok, linkedin. Ahmed onaylamadan hiçbir şey yayınlanmaz.",
+      "editDesc": "Yalnızca içerik departmanı. Bir gönderiyi değiştir (yalnızca verdiğin alanlar; açıklamalar platform bazında birleştirilir). Onaylı bir gönderinin açıklamasını, görsellerini veya platformlarını değiştirmek onu yeniden onaya gönderir.",
+      "submitDesc": "Yalnızca içerik departmanı. Bitmiş bir taslağı onay için Ahmed'e gönder. Hazır değilse eksikleri döndürür.",
+      "atDesc": "Yerel tarih ve saat, ör. 2026-12-07T10:00",
+      "mediaDesc": "Marka klasöründeki görsel dosyaları (ör. brand/media/12/1.png)",
+      "none": "Gönderi yok.",
+      "created": "#{id} numaralı gönderi taslak olarak eklendi.",
+      "edited": "#{id} numaralı gönderi kaydedildi (durum: {status}).",
+      "submitted": "#{id} numaralı gönderi Ahmed'in onayını bekliyor.",
+      "problems": "#{id} numaralı gönderi hazır değil:",
+      "notDraft": "#{id} numaralı gönderi {status} durumunda; yalnızca taslak gönderilebilir.",
+      "noPost": "#{id} numaralı gönderi yok.",
+      "badAt": "Geçerli bir tarih ve saat değil: {at}",
+      "badMedia": "Marka klasöründe bir görsel değil: {path}",
+      "alreadyDecided": "#{id} numaralı gönderi zaten karara bağlandı."
     }
   },
   "rooms": {
@@ -4045,7 +4064,8 @@
         "fired": "{empName} ofisten ayrıldı",
         "server_start": "Ofis açıldı (sunucu başladı)",
         "run_end": "{empName}, #{task} “{taskTitle}” üzerinde bir çalışmayı bitirdi: {status} · {dur} · {cost}",
-        "hr_decided": "#{id} numaralı İK önerisi ({proposal}), {empName}: {status}"
+        "hr_decided": "#{id} numaralı İK önerisi ({proposal}), {empName}: {status}",
+        "content_decided": "#{id} numaralı gönderi: {status}"
       },
       "hr": {
         "approved": "onaylandı",

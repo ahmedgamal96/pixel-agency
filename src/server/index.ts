@@ -16,6 +16,7 @@ import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { teamStats, validateProposal, type Proposal } from "./hr.js";
+import { validatePost, editPost, setStatus, type Post } from "./content.js";
 import { officeToolDefs } from "./office-tools.js";
 import { initSkills, skillCatalog, viewOfSkill, skillById, previewSkill, installSkill, uninstallSkill, installedIds } from "./skills.js";
 import { CATEGORIES, initIntegrations, listIntegrations, saveIntegration, checkIntegration, removeIntegration, entryOf, startOAuth, finishOAuth, addCustom, gateway, setOwnClient } from "./integrations.js";
@@ -227,6 +228,10 @@ const colleaguesOf = (o: OfficeRt) => ({
   gatewayUrl: (self: Employee, id: string) => `http://127.0.0.1:${settings.port}/gw/${mcpToken(self)}/${id}`,
   propose: (by: Employee, p: unknown) => propose(o, by, p),
   proposals: (status?: Proposal["status"]) => loadHr(o).proposals.filter((x) => !status || x.status === status),
+  posts: () => loadContent(o).posts,
+  addPost: (input: Pick<Post, "platforms" | "at" | "pillar" | "captions" | "media" | "by">) => addPost(o, input),
+  putPost: (p: Post) => putPost(o, p),
+  mediaPath: (p: string) => mediaPath(o, p),
   stats: (days: number) => teamStats(o.board.tasks, [...o.employees.values()].map((e) => ({ id: e.cfg.id, name: e.cfg.name, department: e.cfg.department, lastActivity: e.lastActivity })), Date.now(), days, isParkNote),
 });
 
@@ -237,6 +242,53 @@ const loadHr = (o: OfficeRt): HrDoc => readJsonSafe<HrDoc>(hrFile(o), () => ({ n
 const saveHr = (o: OfficeRt, doc: HrDoc) => writeJsonAtomicSync(hrFile(o), doc);
 // The park note is in the office's language: it is told by the text before its first placeholder.
 const isParkNote = (text: string) => { const head = t("server.fallback.waiting", { time: "\u0000" }).split("\u0000")[0].trim(); return !!head && text.includes(head); };
+// ---- the content calendar (content.ts): posts in content.json per office; the content department works on them through office
+// tools, Ahmed approves each post. Media lives in <office cwd>/brand/ (the brand folder) or the office's content folder.
+interface ContentDoc { next: number; posts: Post[] }
+const contentFile = (o: OfficeRt) => path.join(o.store.dir, "content.json");
+const loadContent = (o: OfficeRt): ContentDoc => readJsonSafe<ContentDoc>(contentFile(o), () => ({ next: 1, posts: [] }), { validate: (d) => !!d && typeof (d as ContentDoc).next === "number" && Array.isArray((d as ContentDoc).posts), label: "content" });
+function saveContent(o: OfficeRt, doc: ContentDoc) {
+  writeJsonAtomicSync(contentFile(o), doc);
+  broadcast({ type: "content", office: o.def.id, posts: doc.posts });
+}
+const brandDir = (o: OfficeRt) => path.join(o.def.cwd, "brand");
+const contentDir = (o: OfficeRt) => path.join(o.store.dir, "content");
+// The brand folder the team reads, from templates/agency/brand/ the first time; brand/media/ is where designs go.
+function ensureBrand(o: OfficeRt) {
+  const dir = brandDir(o);
+  try {
+    if (!fs.existsSync(dir)) {
+      const tpl = path.join(PKG_ROOT, "templates", "agency", "brand");
+      if (fs.existsSync(tpl)) fs.cpSync(tpl, dir, { recursive: true });
+    }
+    fs.mkdirSync(path.join(dir, "media"), { recursive: true });
+    fs.mkdirSync(contentDir(o), { recursive: true });
+  } catch (err) { console.warn(`[content] brand folder ${dir}: ${(err as Error).message}`); }
+}
+// A media path a post may use: inside brand/ or the content folder (relative paths start at the office cwd), as a real path.
+function mediaPath(o: OfficeRt, p: string): string | undefined {
+  if (typeof p !== "string" || !p.trim()) return undefined;
+  let real: string;
+  try { real = fs.realpathSync(path.resolve(o.def.cwd, p.trim())); } catch { return undefined; }
+  if (!fs.statSync(real).isFile()) return undefined;
+  for (const base of [brandDir(o), contentDir(o)]) {
+    let root: string;
+    try { root = fs.realpathSync(base); } catch { continue; }
+    if (real.startsWith(root + path.sep)) return real;
+  }
+  return undefined;
+}
+function addPost(o: OfficeRt, input: Pick<Post, "platforms" | "at" | "pillar" | "captions" | "media" | "by">): Post {
+  const doc = loadContent(o), now = Date.now();
+  const p: Post = { ...input, id: doc.next, status: "draft", notes: [], results: {}, created: now, updated: now };
+  saveContent(o, { next: doc.next + 1, posts: [...doc.posts, p] });
+  return p;
+}
+function putPost(o: OfficeRt, p: Post) {
+  const doc = loadContent(o);
+  saveContent(o, { ...doc, posts: doc.posts.map((x) => (x.id === p.id ? p : x)) });
+}
+
 function propose(o: OfficeRt, by: Employee, p: unknown): { ok: true; id: number } | { ok: false; error: string } {
   if (!by.cfg.hr) return { ok: false, error: t("server.hr.hrOnly") };
   const doc = loadHr(o);
@@ -526,6 +578,7 @@ function openOffice(def: OfficeDef): OfficeRt {
   const board = new Board(store.dir);
   const o: OfficeRt = { def, store, employees, board, ledger: new Ledger(store.dir), events: new EventLog(store.dir), runs: new RunLog(store.dir), openRuns: new Map(), progress: new Progress(store.dir, board.tasks), layout: new OfficeLayout(store.dir) };
   offices.set(def.id, o);
+  ensureBrand(o);
   o.layout.ensure([...employees.keys()]); // a saved layout gets a desk for everybody (and remembers who sits where)
   board.on("change", safe("board change", () => broadcast({ type: "board", office: def.id, board: boardPayload(o) })));
   board.on("status", safe("task status", (k: Task, _prev: TaskStatus, by: string) => onTaskStatus(o, k, by)));
@@ -1351,6 +1404,41 @@ r.post("/employees/:id/reset", async (req: OReq, res) => {
 });
 
 // ---- HR: hire / update / fire / skills ----
+// The content calendar for Ahmed (and the bot): read posts, see their images, and decide.
+r.get("/content/posts", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const from = Number(req.query.from) || -Infinity, to = Number(req.query.to) || Infinity, status = String(req.query.status ?? "");
+  res.json(loadContent(o).posts.filter((p) => p.at >= from && p.at <= to && (!status || p.status === status)));
+});
+r.get("/content/posts/:id", (req: OReq, res) => {
+  const o = officeOf(req);
+  const p = o && loadContent(o).posts.find((x) => x.id === Number(req.params.id));
+  if (!p) return res.status(404).json({ error: t("server.notFound") });
+  res.json(p);
+});
+r.get("/content/posts/:id/media/:n", (req: OReq, res) => {
+  const o = officeOf(req);
+  const p = o && loadContent(o).posts.find((x) => x.id === Number(req.params.id));
+  const n = String((req.params as Record<string, string>).n);
+  const m = p && /^\d+$/.test(n) ? p.media[Number(n)] : undefined;
+  const file = o && m ? mediaPath(o, m.path) : undefined; // only inside brand/ or the content folder
+  if (!file) return res.status(404).json({ error: t("server.notFound") });
+  res.sendFile(file);
+});
+const POST_VERDICTS = { approve: "approved", reject: "rejected", sendback: "draft" } as const;
+for (const [verdict, to] of Object.entries(POST_VERDICTS)) r.post(`/content/posts/:id/${verdict}`, (req: OReq, res) => {
+  const o = officeOf(req);
+  const p = o && loadContent(o).posts.find((x) => x.id === Number(req.params.id));
+  if (!o || !p) return res.status(404).json({ error: t("server.notFound") });
+  if (p.status !== "review") return res.status(409).json({ error: t("server.content.alreadyDecided", { id: p.id }) });
+  const note = clean(req.body?.note, 2000) || undefined;
+  const next = setStatus(p, to, "user", note);
+  putPost(o, next);
+  logEvent(o, { kind: "content_decided", by: "user", data: { id: p.id, status: to } });
+  res.json(next);
+});
+
 // HR proposals waiting for (or past) Ahmed's decision. Approving applies one through the office's own hire / edit / fire.
 r.get("/hr/proposals", (req: OReq, res) => {
   const o = officeOf(req);

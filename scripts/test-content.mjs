@@ -87,4 +87,66 @@ console.log("content statuses ok");
   assert.deepEqual(d.browser.map((x) => x.platform), ["linkedin"], "a platform with a result is never listed again");
 }
 console.log("content due ok");
+
+// ---- the content calendar in a running office: tools for the content department, approval through the API ----
+{
+  const fs = (await import("node:fs")).default;
+  const { startOffice } = await import("./office-harness.mjs");
+  const now = Date.now();
+  const bad = { ...post({ id: 1, status: "review", media: [{ path: "/etc/passwd", kind: "image" }], at: now + H }) };
+  const off = await startOffice({
+    employees: { writer: "department: المحتوى\n", other: "" },
+    files: { "data/content.json": JSON.stringify({ next: 2, posts: [bad] }) },
+  });
+  try {
+    const { cwd, get, post: POST, call } = off;
+    // the brand folder is there for the team to read
+    assert.ok(fs.existsSync(path.join(cwd, "brand", "media")), "brand/media created at start");
+    // Review: media outside brand/ or the content folder is never served
+    assert.equal((await fetch(off.O + "/content/posts/1/media/0")).status, 404);
+    assert.equal((await fetch(off.O + "/content/posts/1/media/..%2F..%2Fetc%2Fpasswd")).status, 404);
+
+    const refused = await call("other", "create_post", { platforms: ["facebook"], at: "2030-01-01T10:00", pillar: "tips", captions: { facebook: "x" } });
+    assert.equal(refused.isError, true, "only the content department");
+    const at = new Date(now + 2 * H), local = `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}T${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
+    const made = await call("writer", "create_post", { platforms: ["facebook", "instagram"], at: local, pillar: "tips", captions: { facebook: "fb", instagram: "ig" } });
+    assert.equal(made.isError, false, made.text);
+    const id = Number(/#(\d+)/.exec(made.text)[1]);
+    assert.equal((await get(`/content/posts/${id}`)).status, "draft");
+    // Instagram without an image: the problem comes back, the post stays a draft
+    const nope = await call("writer", "submit_post", { id });
+    assert.equal(nope.isError, true);
+    assert.match(nope.text, /instagram/);
+    assert.equal((await get(`/content/posts/${id}`)).status, "draft");
+    // an image from brand/media, then submit
+    fs.mkdirSync(path.join(cwd, "brand", "media", String(id)), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "brand", "media", String(id), "1.png"), "PNG");
+    assert.equal((await call("writer", "edit_post", { id, media: ["/etc/hosts"] })).isError, true, "media outside brand/ refused");
+    assert.equal((await call("writer", "edit_post", { id, media: [`brand/media/${id}/1.png`] })).isError, false);
+    assert.equal((await call("writer", "submit_post", { id })).isError, false);
+    const inReview = await get(`/content/posts/${id}`);
+    assert.equal(inReview.status, "review");
+    assert.equal(inReview.at, at.setSeconds(0, 0), "local time");
+    assert.equal((await get("/content/posts?status=review")).length, 2);
+    const media = await fetch(off.O + `/content/posts/${id}/media/0`);
+    assert.equal(media.status, 200);
+    assert.equal(await media.text(), "PNG");
+    assert.match((await call("writer", "list_posts", {})).text, new RegExp(`#${id}`));
+    // no tool approves
+    assert.equal((await call("writer", "approve_post", { id }).catch(() => ({ isError: true }))).isError, true);
+    // approve twice
+    assert.equal((await POST(`/content/posts/${id}/approve`, {})).status, 200);
+    const twice = await POST(`/content/posts/${id}/approve`, {});
+    assert.equal(twice.status, 409);
+    assert.match((await twice.json()).error, /already decided/i);
+    // send back and reject
+    assert.equal((await POST("/content/posts/1/sendback", { note: "fix the image" })).status, 200);
+    const back = await get("/content/posts/1");
+    assert.equal(back.status, "draft");
+    assert.equal(back.notes.at(-1).text, "fix the image");
+    assert.equal((await POST("/content/posts/1/reject", { note: "no" })).status, 409, "a draft is not waiting for a decision");
+  } catch (e) { console.error(off.log().slice(-3000)); throw e; }
+  finally { await off.stop(); }
+}
+console.log("content office ok");
 console.log("content ok");

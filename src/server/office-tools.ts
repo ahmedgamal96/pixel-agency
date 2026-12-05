@@ -7,6 +7,7 @@ import fs from "node:fs";
 import { writeFileAtomicSync } from "./fsutil.js";
 import { t } from "./runtime.js";
 import type { Proposal, teamStats } from "./hr.js";
+import { PLATFORMS, editPost, setStatus, validatePost, type Media, type Platform, type Post } from "./content.js";
 
 export interface Colleagues {
   list(): Employee[];
@@ -24,9 +25,14 @@ export interface Colleagues {
   propose(by: Employee, p: unknown): { ok: true; id: number } | { ok: false; error: string };
   proposals(status?: Proposal["status"]): Proposal[];
   stats(days: number): ReturnType<typeof teamStats>;
+  // the content calendar (content.ts): read, add and replace posts; mediaPath = the real path of a file a post may use, or undefined
+  posts(): Post[];
+  addPost(input: Pick<Post, "platforms" | "at" | "pillar" | "captions" | "media" | "by">): Post;
+  putPost(p: Post): void;
+  mediaPath(p: string): string | undefined;
 }
 
-export const OFFICE_TOOLS = ["remember", "propose_idea", "list_ideas", "promote_idea", "review_idea", "edit_idea", "list_colleagues", "message_colleague", "raise_hand", "share_note", "read_notes", "edit_note", "delete_note", "list_tasks", "update_task", "assign_task", "start_task", "colleague_activity", "team_stats", "propose_hire", "propose_change", "list_proposals"].map((n) => `mcp__office__${n}`);
+export const OFFICE_TOOLS = ["remember", "propose_idea", "list_ideas", "promote_idea", "review_idea", "edit_idea", "list_colleagues", "message_colleague", "raise_hand", "share_note", "read_notes", "edit_note", "delete_note", "list_tasks", "update_task", "assign_task", "start_task", "colleague_activity", "team_stats", "propose_hire", "propose_change", "list_proposals", "list_posts", "create_post", "edit_post", "submit_post"].map((n) => `mcp__office__${n}`);
 
 const text = (s: string, isError = false) => ({ content: [{ type: "text" as const, text: s }], ...(isError ? { isError: true } : {}) });
 
@@ -61,7 +67,69 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
   const notHr = () => text(t("server.hr.hrOnly"), true);
   const proposed = (r: { ok: true; id: number } | { ok: false; error: string }) => (r.ok ? text(t("server.hr.proposed", { id: r.id })) : text(r.error, true));
   const proposalLine = (p: Proposal) => `#${p.id} [${p.status}] ${p.kind} — ${p.hire ? `${p.hire.name} (${p.hire.role}, ${p.hire.department})` : nameOf(p.target ?? "")} — ${p.reason.replace(/\s+/g, " ").slice(0, 200)}${p.result ? ` → ${p.result}` : ""}`;
+  // ---- content calendar: the content department only ----
+  const inContent = () => /^(المحتوى|content)$/i.test((self.cfg.department ?? "").trim());
+  const notContent = () => text(t("server.content.deptOnly"), true);
+  const parseAt = (s: string) => Date.parse(s.trim().replace(" ", "T")); // no offset = the office's local time
+  const at2s = (ms: number) => { const d = new Date(ms), p2 = (n: number) => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`; };
+  const toMedia = (list: string[]): Media[] | string => {
+    const out: Media[] = [];
+    for (const m of list) { const p = colleagues.mediaPath(m); if (!p) return t("server.content.badMedia", { path: m }); out.push({ path: p, kind: "image" }); }
+    return out;
+  };
+  const postOf = (id: number) => colleagues.posts().find((x) => x.id === id);
+  const postLine = (p: Post) => `#${p.id} [${p.status}] ${at2s(p.at)} ${p.platforms.join("+")} · ${p.pillar} · ${p.media.length} img — ${(Object.values(p.captions)[0] ?? "").replace(/\s+/g, " ").slice(0, 100)}${p.notes.length ? ` (${p.notes[p.notes.length - 1].text.slice(0, 120)})` : ""}`;
+  const captionsSchema = z.object({ facebook: z.string().optional(), instagram: z.string().optional(), tiktok: z.string().optional(), linkedin: z.string().optional() });
+  const platformsSchema = z.array(z.enum(PLATFORMS as unknown as [Platform, ...Platform[]]));
   return [
+      tool("list_posts", t("server.content.listDesc"), {
+        from: z.string().optional().describe(t("server.content.atDesc")), to: z.string().optional().describe(t("server.content.atDesc")),
+        status: z.enum(["draft", "review", "approved", "publishing", "published", "partly_published", "failed", "rejected"]).optional(),
+      }, async ({ from, to, status }) => {
+        if (!inContent()) return notContent();
+        const f = from ? parseAt(from) : -Infinity, u = to ? parseAt(to) : Infinity;
+        const list = colleagues.posts().filter((p) => p.at >= f && p.at <= u && (!status || p.status === status)).sort((a, b) => a.at - b.at);
+        return text(list.length ? list.slice(-80).map(postLine).join("\n") : t("server.content.none"));
+      }),
+      tool("create_post", t("server.content.createDesc"), {
+        platforms: platformsSchema, at: z.string().describe(t("server.content.atDesc")), pillar: z.string(),
+        captions: captionsSchema.optional(), media: z.array(z.string()).optional().describe(t("server.content.mediaDesc")),
+      }, async ({ platforms, at, pillar, captions, media }) => {
+        if (!inContent()) return notContent();
+        const when = parseAt(at);
+        if (!Number.isFinite(when)) return text(t("server.content.badAt", { at }), true);
+        const m = toMedia(media ?? []);
+        if (typeof m === "string") return text(m, true);
+        const p = colleagues.addPost({ platforms, at: when, pillar: pillar.trim().slice(0, 60), captions: captions ?? {}, media: m, by: self.cfg.id });
+        return text(t("server.content.created", { id: p.id }));
+      }),
+      tool("edit_post", t("server.content.editDesc"), {
+        id: z.number(), platforms: platformsSchema.optional(), at: z.string().optional().describe(t("server.content.atDesc")), pillar: z.string().optional(),
+        captions: captionsSchema.optional(), media: z.array(z.string()).optional().describe(t("server.content.mediaDesc")),
+      }, async ({ id, platforms, at, pillar, captions, media }) => {
+        if (!inContent()) return notContent();
+        const p = postOf(id);
+        if (!p) return text(t("server.content.noPost", { id }), true);
+        const when = at !== undefined ? parseAt(at) : undefined;
+        if (when !== undefined && !Number.isFinite(when)) return text(t("server.content.badAt", { at: at ?? "" }), true);
+        const m = media !== undefined ? toMedia(media) : undefined;
+        if (typeof m === "string") return text(m, true);
+        try {
+          const next = editPost(p, { platforms, at: when, pillar, captions: captions ? { ...p.captions, ...captions } : undefined, media: m }, self.cfg.id);
+          colleagues.putPost(next);
+          return text(t("server.content.edited", { id, status: next.status }));
+        } catch (err) { return text((err as Error).message, true); }
+      }),
+      tool("submit_post", t("server.content.submitDesc"), { id: z.number() }, async ({ id }) => {
+        if (!inContent()) return notContent();
+        const p = postOf(id);
+        if (!p) return text(t("server.content.noPost", { id }), true);
+        if (p.status !== "draft") return text(t("server.content.notDraft", { id, status: p.status }), true);
+        const problems = validatePost(p);
+        if (problems.length) return text(t("server.content.problems", { id }) + "\n- " + problems.join("\n- "), true);
+        colleagues.putPost(setStatus(p, "review", self.cfg.id));
+        return text(t("server.content.submitted", { id }));
+      }),
       // ---- HR: only the office's HR employee (cfg.hr) may use these ----
       tool("team_stats", t("server.hr.statsDesc"), { days: z.number().optional().describe(t("server.hr.daysDesc")) }, async ({ days }) => {
         if (!self.cfg.hr) return notHr();

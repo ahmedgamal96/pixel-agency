@@ -382,6 +382,25 @@
       "alreadyDecided": "Proposal #{id} was already decided.",
       "cap": "The team is at its cap of {max} employees.",
       "targetGone": "{id} is not on the team any more."
+    },
+    "content": {
+      "deptOnly": "Only the content department can use this tool.",
+      "listDesc": "Content department only. The content calendar: posts with their time, platforms, status and last note.",
+      "createDesc": "Content department only. Add a post to the calendar as a draft. Platforms: facebook, instagram, tiktok, linkedin. Nothing is published until Ahmed approves it.",
+      "editDesc": "Content department only. Change a post (only the fields you give; captions are merged per platform). Changing captions, images or platforms of an approved post sends it back for a new approval.",
+      "submitDesc": "Content department only. Send a finished draft to Ahmed for approval. Returns what is missing if it is not ready.",
+      "atDesc": "Local date and time, e.g. 2026-12-07T10:00",
+      "mediaDesc": "Image files inside the brand folder (e.g. brand/media/12/1.png)",
+      "none": "No posts.",
+      "created": "Post #{id} added as a draft.",
+      "edited": "Post #{id} saved (status: {status}).",
+      "submitted": "Post #{id} is waiting for Ahmed's approval.",
+      "problems": "Post #{id} is not ready:",
+      "notDraft": "Post #{id} is {status}; only a draft can be submitted.",
+      "noPost": "There is no post #{id}.",
+      "badAt": "Not a date and time: {at}",
+      "badMedia": "Not an image inside the brand folder: {path}",
+      "alreadyDecided": "Post #{id} was already decided."
     }
   },
   "rooms": {
@@ -4100,7 +4119,8 @@
         "fired": "{empName} left the office",
         "server_start": "Office opened (server started)",
         "run_end": "{empName} finished a run on #{task} “{taskTitle}”: {status} · {dur} · {cost}",
-        "hr_decided": "HR proposal #{id} ({proposal}) for {empName}: {status}"
+        "hr_decided": "HR proposal #{id} ({proposal}) for {empName}: {status}",
+        "content_decided": "Post #{id}: {status}"
       },
       "hr": {
         "approved": "approved",
