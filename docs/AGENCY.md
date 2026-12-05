@@ -1,4 +1,4 @@
-# الإيجنسي الافتراضية — دليل التشغيل (المرحلة 1 و 2 و 3)
+# الإيجنسي الافتراضية — دليل التشغيل (المراحل 1 لـ 4)
 
 المشروع ده نسخة من [Pixel Office](https://github.com/basriayaz/pixel-office) (رخصة MIT) متعدلة عشان تبقى أساس إيجنسي Double Business: الموظفين بيشتغلوا على Claude، ولو باقة Claude خلصت المهمة بتكمل على Codex، والمهام المتكررة بتشتغل في مواعيدها، وإنت بتتابع وتوافق من تيليجرام.
 
@@ -172,3 +172,35 @@ curl -s "http://127.0.0.1:4747/api/offices/$O/org/proposals?status=pending"
 ```
 
 الحد ده على اقتراحات المؤسِّس بس؛ إنت تقدر تعين بنفسك من الواجهة في أي وقت.
+
+## 10. فيسبوك وإنستجرام (Meta)
+
+الموظفين بيوصلوا لصفحة فيسبوك وحساب إنستجرام من خلال المكتب بس: المكتب ماسك التوكن، والموظف بيطلب، وإنت بتوافق من تيليجرام. التوكن عمره ما بيظهر في رسالة أو لوج أو كارت.
+
+### إنشاء الـ App والتوكن (مرة واحدة، من المتصفح)
+
+1. ادخل [developers.facebook.com](https://developers.facebook.com) واعمل App نوعه **Business**، واربطه بالـ Business Manager اللي مالك الصفحة.
+2. ضيف للـ App المنتجات دي: **Instagram Graph API** و **Facebook Login for Business**.
+3. الصلاحيات المطلوبة:
+   `pages_manage_posts`، `pages_read_engagement`، `pages_messaging`، `pages_read_user_content`، `pages_manage_engagement`، `read_insights`، `instagram_basic`، `instagram_content_publish`، `instagram_manage_messages`، `instagram_manage_comments`، `instagram_manage_insights`، `business_management`.
+4. في Business Settings → Users → **System Users**: اعمل System User (Admin)، اديله الصفحة وحساب إنستجرام بصلاحية كاملة، وبعدين **Generate New Token** للـ App ده بالصلاحيات اللي فوق، واختار إن التوكن **ميخلصش** (Never).
+5. على موبايل إنستجرام: Settings → Messages and story replies → Message controls → فعّل **Allow access to messages** (من غيرها الرسايل مش بتوصل للـ API).
+6. الرد على رسايل العملاء ممكن يحتاج **Business Verification** و **App Review** (Advanced Access) للصلاحيات `pages_messaging` و `instagram_manage_messages`. النشر والأرقام بيشتغلوا قبلها على حساباتك إنت.
+7. هات الأرقام: `pageId` (Page → About → Page ID)، و `igUserId` (من Graph API Explorer: `/{pageId}?fields=instagram_business_account`).
+
+### ملف الإعدادات
+
+```bash
+cat > ~/.pixel-office/meta.json <<'JSON'
+{ "pageId": "1234567890", "igUserId": "17841400000000000", "pageToken": "EAA...", "graphVersion": "v21.0" }
+JSON
+chmod 600 ~/.pixel-office/meta.json
+```
+
+### التشييك
+
+```bash
+npm run build && npm run meta:check
+```
+
+بيطبع اسم الصفحة، واسم حساب إنستجرام، وسطر لكل حاجة (النشر، رسايل ماسنجر، رسايل إنستجرام، الأرقام): `ok` أو رسالة الخطأ من Meta زي ما هي (من غير التوكن). لو حاجة مش ok، الصلاحيات اللي بيقولها الخطأ هي اللي ناقصة في خطوة 3 أو 6.
