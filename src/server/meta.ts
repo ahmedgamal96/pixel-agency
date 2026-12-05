@@ -149,7 +149,8 @@ export function metaClient(cfg: MetaConfig, f: Fetch = fetch, sleep: (ms: number
         await sleep(POLL_MS);
       }
       const { id } = await g<{ id: string }>("POST", `/${cfg.igUserId}/media_publish`, { creation_id: container });
-      const link = (await g<{ permalink?: string }>("GET", `/${id}`, { fields: "permalink" })).permalink ?? `https://www.instagram.com/`;
+      // published now: a failed link read must not fail the step (a retry would post it a second time)
+      const link = await g<{ permalink?: string }>("GET", `/${id}`, { fields: "permalink" }).then((r) => r.permalink, () => undefined) ?? `https://www.instagram.com/`;
       return { id, url: link };
     },
 

@@ -162,12 +162,13 @@ export async function syncActions(deps: Deps, actions: Action[], employees: Memb
     if (a.status === "pending" && !seen.has(`card:${a.id}`)) {
       seen.add(`card:${a.id}`);
       const name = employees.find((e) => e.id === a.by)?.name ?? a.by;
+      const files: Array<{ data: Buffer; name: string }> = [];
       if (a.preview.images.length) {
-        const files: Array<{ data: Buffer; name: string }> = [];
         for (let n = 0; n < Math.min(10, a.preview.images.length); n++) { try { files.push(await deps.office.actionImage(a.id, n)); } catch {} }
         if (files.length) await deps.tg.sendPhotos(files, `طلب #${a.id}`);
       }
-      const c = actionCard(a, name, caps);
+      const c = actionCard(a, name, caps, files.length);
+      for (const [i, part] of c.parts.entries()) await deps.tg.send(`📝 طلب #${a.id} (${i + 1}/${c.parts.length})\n${part}`);
       cards.set(a.id, (await deps.tg.send(c.text, c.buttons)).message_id);
       continue;
     }

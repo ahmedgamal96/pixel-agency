@@ -155,16 +155,25 @@ export function teamCard(group: Proposal[], caps: Capability[]): { text: string;
 
 // A request through the approval gate: who asks, for what (the capability's title), what exactly goes out, and when.
 const dayTime = (ms: number) => { const d = new Date(ms); return `${d.getDate()}/${d.getMonth() + 1} ${hhmm(ms)}`; };
-export function actionCard(a: Action, employeeName: string, caps: Capability[] = []): { text: string; buttons: Button[] } {
+// The card for a request. Ahmed approves exactly what runs, so the whole text is shown: on the card when it fits, else in
+// parts sent before it (Telegram takes 4096 characters a message). `shown` is how many images reached Telegram.
+const CARD_TEXT = 3000, PART = 3500;
+export function actionCard(a: Action, employeeName: string, caps: Capability[] = [], shown = a.preview.images.length): { text: string; buttons: Button[]; parts: string[] } {
   const what = a.kind === "manual" ? "طلب موافقة" : caps.find((c) => c.id === a.capability)?.title ?? a.capability;
   const lines = [`🔐 طلب #${a.id} من ${employeeName} — ${what}`, "", a.summary];
   if (a.at) lines.push(`🕒 الميعاد: ${dayTime(a.at)}`);
-  if (a.preview.images.length) lines.push(`🖼 ${a.preview.images.length} صورة (فوق)`);
-  if (a.preview.text) lines.push("", clip(a.preview.text, 1500));
-  return { text: lines.join("\n"), buttons: [{ text: "✅ موافق", data: `xa:${a.id}` }, { text: "❌ رفض", data: `xr:${a.id}` }, { text: "✏️ رجّعه بتعديل", data: `xs:${a.id}` }] };
+  const n = a.preview.images.length;
+  if (n) lines.push(shown < n ? `⚠️ ${shown} من ${n} صور بس وصلت (فوق): متوافقش قبل ما تشوفهم` : `🖼 ${n} صورة (فوق)`);
+  const parts: string[] = [];
+  if (a.preview.text.length <= CARD_TEXT) { if (a.preview.text) lines.push("", a.preview.text); }
+  else {
+    for (let i = 0; i < a.preview.text.length; i += PART) parts.push(a.preview.text.slice(i, i + PART));
+    lines.push("", `📝 النص كامل في ${parts.length} رسايل فوق`);
+  }
+  return { text: lines.join("\n"), parts, buttons: [{ text: "✅ موافق", data: `xa:${a.id}` }, { text: "❌ رفض", data: `xr:${a.id}` }, { text: "✏️ رجّعه بتعديل", data: `xs:${a.id}` }] };
 }
 export function actionOutcome(a: Action): string | undefined {
   if (a.status === "done") return `✅ الطلب #${a.id} اتنفذ: ${a.summary}${a.result?.text ? `\n${a.result.text}` : ""}${a.result?.links.length ? `\n${a.result.links.join("\n")}` : ""}`;
-  if (a.status === "failed") return `⚠️ الطلب #${a.id} متنفذش: ${a.error ?? ""}${a.tries < 3 ? " (هيتجرب تاني لوحده لو ينفع)" : ""}`;
+  if (a.status === "failed") return `⚠️ الطلب #${a.id} متنفذش: ${a.error ?? ""}${a.retry && a.tries < 3 ? " (هيتجرب تاني لوحده)" : ""}`;
   return undefined;
 }

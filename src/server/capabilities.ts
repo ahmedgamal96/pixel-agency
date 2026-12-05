@@ -20,6 +20,7 @@ export function listCapabilities(ctx: { integrations: Array<{ id: string; name: 
   ];
 }
 
+const META_IDS = new Set(metaCapabilities(false).map((c) => c.id));
 const INTEGRATION = /^integration:([a-z0-9][a-z0-9_.-]*)$/i;
 
 // Sets what the capability ids give: Chrome, the integrations, and the list itself. Ids not of a known kind throw.
@@ -28,6 +29,7 @@ export function applyCapabilities(cfg: EmployeeConfig, ids: string[]): EmployeeC
   let chrome = false;
   for (const id of ids) {
     if (id === "chrome") { chrome = true; continue; }
+    if (META_IDS.has(id)) continue; // the office does these itself (approval gate); the list is what gives them
     const m = INTEGRATION.exec(id);
     if (!m) throw new Error(`unknown capability ${id}`);
     integrations.push(m[1]);

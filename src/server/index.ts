@@ -497,6 +497,14 @@ function updateAction(o: OfficeRt, id: number, fn: (a: Action) => Action): Actio
   saveActions(o, doc);
   return doc.actions[i];
 }
+// What a request may show: JPEG, PNG or WebP (by their first bytes, not the name), 8 MB at most (Instagram's limit).
+const IMAGE_MAX = 8 * 1024 * 1024;
+function imageType(b: Buffer): string | undefined {
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return ".jpg";
+  if (b.length >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return ".png";
+  if (b.length >= 12 && b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP") return ".webp";
+  return undefined;
+}
 // A file an employee may show with a request: inside its working folder (or the office data folder), and there.
 function imageOf(o: OfficeRt, e: Employee | undefined, file: string): string | undefined {
   const roots = [e?.cfg.cwd, o.store.dir].filter((x): x is string => !!x).map((r) => path.resolve(r));
@@ -511,17 +519,24 @@ function request(o: OfficeRt, self: Employee, r: RequestIn): { ok: true; id: num
     if (!h || h.capability !== r.capability) return { ok: false, error: t("server.actions.unknownKind", { kind: r.kind }) };
     if (!self.cfg.capabilities?.includes(r.capability)) return { ok: false, error: t("server.actions.noCapability", { capability: r.capability }) }; // Review Focus 5
   }
-  const images: string[] = [];
-  for (const f of r.preview.images.slice(0, 10)) {
-    const real = imageOf(o, self, f);
-    if (!real) return { ok: false, error: t("server.actions.badImage", { file: f }) };
-    images.push(real);
-  }
   const summary = clean(r.summary, 300).replace(/\s+/g, " ");
   if (!summary) return { ok: false, error: "a summary is required" };
   const doc = loadActions(o);
+  // the images are copied when asked: what Ahmed sees on the card is what runs, whatever happens to the files after
+  const found: Array<{ data: Buffer; ext: string }> = [];
+  for (const f of r.preview.images.slice(0, 10)) {
+    const real = imageOf(o, self, f);
+    if (!real) return { ok: false, error: t("server.actions.badImage", { file: f }) };
+    const data = fs.statSync(real).size <= IMAGE_MAX ? fs.readFileSync(real) : Buffer.alloc(0);
+    const ext = imageType(data);
+    if (!ext) return { ok: false, error: t("server.actions.badImage", { file: f }) }; // only real images: never a config file or a key
+    found.push({ data, ext });
+  }
+  const dir = path.join(o.store.dir, "action-images");
+  if (found.length) fs.mkdirSync(dir, { recursive: true });
+  const images = found.map((x, n) => { const f = path.join(dir, `${doc.next}-${n}${x.ext}`); fs.writeFileSync(f, x.data); return f; });
   const a: Action = { id: doc.next, by: self.cfg.id, capability: r.capability, kind: r.kind, summary, preview: { text: clean(r.preview.text, 20000), images }, payload: r.payload,
-    ...(r.at !== undefined ? { at: r.at } : {}), status: "pending", created: Date.now(), tries: 0 };
+    ...(r.at !== undefined ? { at: r.at } : {}), status: "pending", created: Date.now(), tries: 0, retry: r.kind !== "manual" && !!handlers.get(r.kind)?.retry };
   saveActions(o, { next: doc.next + 1, actions: [...doc.actions, a] });
   logEvent(o, { kind: "action_requested", emp: self.cfg.id, empName: self.cfg.name, by: self.cfg.id, data: { id: a.id, action: a.kind } });
   return { ok: true, id: a.id };
@@ -955,7 +970,9 @@ app.use(express.json({ limit: "1mb" }));
 app.use(express.static(path.join(PKG_ROOT, "web")));
 
 // What an employee can use now, as capability ids: Chrome and the integrations set on it (by the founder or by hand).
-const toolsOf = (cfg: EmployeeConfig) => [...(cfg.chrome ? ["chrome"] : []), ...(cfg.integrations ?? []).map((i) => `integration:${i}`)];
+// what an employee holds: Chrome and its integrations from their switches, and the office's own capabilities (meta.*) from its list
+const toolsOf = (cfg: EmployeeConfig) => [...(cfg.chrome ? ["chrome"] : []), ...(cfg.integrations ?? []).map((i) => `integration:${i}`),
+  ...(cfg.capabilities ?? []).filter((c) => c !== "chrome" && !c.startsWith("integration:"))];
 function publicInfo(e: Employee) {
   const { id, name, role, color, look, officeId } = e.cfg;
   return { id, office: officeId, name, role, color, look, engine: e.engine, status: e.status, cost: e.cost, context: e.context, task: e.currentTask ?? null, model: e.model ?? e.cfg.model ?? null, sickUntil: e.sickUntil || undefined, manager: !!e.cfg.manager, founder: !!e.cfg.founder, department: e.cfg.department ?? null, capabilities: toolsOf(e.cfg), queued: e.queue.length, compacting: e.isCompacting,
@@ -1806,8 +1823,10 @@ r.get("/actions/:id/image/:n", (req: OReq, res) => {
   const a = loadActions(o).actions.find((x) => x.id === Number(req.params.id));
   const file = a?.preview.images[Number((req.params as Record<string, string>).n)];
   const real = a && file ? imageOf(o, o.employees.get(a.by), file) : undefined; // checked again: the file may have moved
-  if (!real) return res.status(404).json({ error: t("server.notFound") });
-  res.sendFile(real);
+  const data = real && fs.statSync(real).size <= IMAGE_MAX ? fs.readFileSync(real) : undefined;
+  const ext = data && imageType(data);
+  if (!data || !ext) return res.status(404).json({ error: t("server.notFound") }); // only an image, even for a request stored before copies
+  res.type(ext).send(data);
 });
 // What the founder may give an employee (the bot shows them by title on its cards).
 r.get("/capabilities", (req: OReq, res) => {

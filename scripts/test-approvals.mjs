@@ -126,6 +126,18 @@ console.log("approvals model ok");
     assert.equal(img.status, 200);
     assert.equal(Buffer.from(await img.arrayBuffer()).length, 7);
     assert.equal((await fetch(`${off.O}/actions/${pic.id}/image/5`)).status, 404);
+    // Final review: what Ahmed saw is what runs: the image is kept as it was when asked, even if the file changes after
+    assert.ok(!pic.preview.images[0].startsWith(path.join(fs.realpathSync(home), "work")), "a copy, not the employee's file");
+    fs.writeFileSync(path.join(home, "work", "s", "pic.png"), Buffer.from([137, 80, 78, 71, 9, 9, 9, 9, 9, 9]));
+    assert.equal(Buffer.from(await (await fetch(`${off.O}/actions/${pic.id}/image/0`)).arrayBuffer()).length, 7, "still the approved bytes");
+    // Final review: only real images, so no file with the token (or any other file) can be served or sent to Telegram
+    fs.writeFileSync(path.join(home, "work", "s", "meta.json"), JSON.stringify({ pageId: "1", pageToken: "SECRET-TOKEN" }));
+    fs.writeFileSync(path.join(home, "work", "s", "token.png"), JSON.stringify({ pageToken: "SECRET-TOKEN" }));
+    for (const f of ["meta.json", "token.png"]) {
+      const bad = await call("s", "request_approval", { summary: `Leak ${f}`, details: "x", images: [f] });
+      assert.equal(bad.isError, true, `${f} is refused`);
+    }
+    assert.ok(!(await get("/actions")).some((a) => a.summary.startsWith("Leak")));
     const outside = await call("s", "request_approval", { summary: "Sneaky", details: "x", images: ["../../config.json"] });
     assert.equal(outside.isError, true, "a file outside the employee's folder is refused");
     // meta_publish: only for holders; checked before it becomes a request; scheduled with a local time
@@ -141,6 +153,8 @@ console.log("approvals model ok");
     assert.match(pa.preview.text, /Weekend offer #ig/);
     assert.equal(pa.preview.images.length, 1);
     assert.deepEqual(pa.payload.platforms, ["facebook", "instagram"]);
+    assert.equal(pa.retry, true, "the request says whether a failure is tried again");
+    assert.equal((await get("/actions")).find((a) => a.kind === "manual").retry, false);
     const np = await call("n", "meta_publish", { platforms: ["facebook"], caption: "x" }).catch((e) => ({ isError: true, text: e.message }));
     assert.equal(np.isError, true);
     assert.match(np.text, /not found/, "not listed for an employee without it");
@@ -148,4 +162,35 @@ console.log("approvals model ok");
   finally { await off.stop(); }
 }
 console.log("approvals office ok");
+
+// Final review: the founder can give a Meta capability (proposal → approval), and switching Chrome keeps it
+{
+  const fs = (await import("node:fs")).default;
+  const { startOffice } = await import("./office-harness.mjs");
+  const { applyCapabilities } = await import(path.join(path.resolve(import.meta.dirname, "..", "dist", "server"), "capabilities.js"));
+  const cfg = applyCapabilities({ id: "x", name: "X" }, ["meta.publish", "integration:canva"]);
+  assert.deepEqual(cfg.capabilities, ["meta.publish", "integration:canva"]);
+  assert.deepEqual(cfg.integrations, ["canva"]);
+  assert.throws(() => applyCapabilities({ id: "x", name: "X" }, ["meta.nonsense"]));
+  const off = await startOffice({ employees: { f: "founder: true\n" }, files: { "meta.json": JSON.stringify({ pageId: "1", igUserId: "2", pageToken: "T" }) } });
+  try {
+    const { home, get, post, put, call } = off;
+    const made = await call("f", "propose_hire", { name: "Mona", role: "social", department: "التسويق", prompt: "You are Mona.", reason: "posts", capabilities: ["meta.publish"] });
+    assert.equal(made.isError, false, made.text);
+    const p = (await get("/org/proposals?status=pending")).find((x) => x.hire?.name === "Mona");
+    assert.equal((await post(`/org/proposals/${p.id}/approve`, {})).status, 200);
+    const done = (await get("/org/proposals")).find((x) => x.id === p.id);
+    assert.equal(done.status, "approved", JSON.stringify(done));
+    assert.ok(!String(done.result ?? "").startsWith("failed"), String(done.result));
+    const mona = (await get("/employees")).find((e) => e.name === "Mona");
+    const md = () => fs.readFileSync(path.join(home, "employees", mona.id, "agent.md"), "utf8");
+    assert.match(md(), /^capabilities: meta\.publish$/m);
+    assert.equal((await put(`/employees/${mona.id}/chrome`, { on: true })).status ?? 200, 200);
+    assert.match(md(), /^capabilities: .*meta\.publish/m, "Chrome on keeps meta.publish");
+    assert.match(md(), /^capabilities: .*chrome/m);
+    assert.ok((await get("/employees")).find((e) => e.id === mona.id).capabilities.includes("meta.publish"));
+  } catch (e) { console.error(off.log().slice(-3000)); throw e; }
+  finally { await off.stop(); }
+}
+console.log("approvals founder ok");
 console.log("approvals ok");

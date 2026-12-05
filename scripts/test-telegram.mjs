@@ -298,7 +298,7 @@ const named = (list, name) => list.filter((c) => c[0] === name);
   {
     const c = actionCard(action(3, { at: new Date(2026, 11, 6, 18, 30).getTime() }), "Sara", caps);
     for (const s of ["Sara", "النشر على فيسبوك وإنستجرام", "Post #3", "18:30"]) assert.ok(c.text.includes(s), `action card has ${s}`);
-    assert.ok(c.text.includes("x".repeat(1500)) && !c.text.includes("x".repeat(1501)));
+    assert.ok(c.text.includes("x".repeat(2000)), "the whole text Ahmed approves is on the card");
     assert.deepEqual(c.buttons.map((b) => b.data), ["xa:3", "xr:3", "xs:3"]);
     assert.deepEqual(parseCallback("xs:3"), { act: "xs", id: 3 });
     assert.ok(actionCard(action(4, { kind: "manual", capability: "manual" }), "Sara", caps).text.includes("Post #4"));
@@ -352,6 +352,28 @@ const named = (list, name) => list.filter((c) => c[0] === name);
     acts[0].status = "done"; acts[0].result = { text: "posted", links: ["https://fb.com/p/1"] }; acts[0].tries = 2;
     await syncActions(deps, acts, employees, caps);
     assert.ok(named(calls.tg, "send").at(-1)[1].includes("https://fb.com/p/1"));
+  }
+  // Final review: what Ahmed approves is all shown. A long text comes in parts before the card; a missing image is said;
+  // a failure that will not be retried does not promise a retry.
+  {
+    const long = Array.from({ length: 9000 }, (_, i) => String.fromCharCode(97 + (i % 26))).join("");
+    const acts = [action(9, { preview: { text: long, images: ["/a.png", "/b.png"] } })];
+    const { calls, deps } = fakes([], [], acts);
+    deps.office.actionImage = async (id, n) => { if (n === 1) throw new Error("404"); return { data: Buffer.from([1]), name: "a.png" }; };
+    deps.state = {};
+    await syncActions(deps, acts, employees, caps);
+    const sends = named(calls.tg, "send");
+    assert.ok(sends.length >= 3, "parts, then the card");
+    assert.ok(sends.every((c) => c[1].length <= 4096), "each message fits Telegram");
+    assert.ok(sends.map((c) => c[1]).join("").replace(/[^a-z]/g, "").includes(long), "the whole text reached Telegram");
+    const card = sends.at(-1);
+    assert.deepEqual(card[2].map((b) => b.data), ["xa:9", "xr:9", "xs:9"]);
+    assert.match(card[1], /1 من 2/, "the card says an image is missing");
+    const { actionOutcome } = await import(path.join(dist, "format.js"));
+    const failed = action(10, { status: "failed", error: "stale: newer message", tries: 1 });
+    assert.ok(!actionOutcome({ ...failed, retry: false }).includes("تاني"), "no retry promised for a reply");
+    assert.ok(actionOutcome({ ...failed, retry: true }).includes("تاني"));
+    assert.ok(!actionOutcome({ ...failed, retry: true, tries: 3 }).includes("تاني"));
   }
   // on start-up, requests that already ended are not announced again
   {

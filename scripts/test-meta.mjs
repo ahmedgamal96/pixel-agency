@@ -71,14 +71,14 @@ console.log("meta config ok");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "po-pub-"));
 const img = (n) => { const f = path.join(tmp, `p${n}.jpg`); fs.writeFileSync(f, Buffer.from([0xff, 0xd8, n])); return f; };
 const noSleep = async () => {};
-function graphFor({ igFails = false, pollsBeforeFinished = 2 } = {}) {
+function graphFor({ igFails = false, pollsBeforeFinished = 2, permalinkFails = false } = {}) {
   let nextId = 1000, polls = 0;
   return fakeGraph({
     "POST /111/feed": () => ({ id: `111_${++nextId}` }),
     "POST /111/photos": (u, init) => ({ id: `${++nextId}`, ...(init.body.get("published") === "false" ? {} : { post_id: `111_${nextId}` }) }),
     "/c?\\d+": (u) => u.searchParams.get("fields") === "images" ? { images: [{ source: `https://cdn.fb/${u.pathname.split("/").pop()}.jpg` }] }
       : u.searchParams.get("fields") === "status_code" ? { status_code: ++polls > pollsBeforeFinished ? "FINISHED" : "IN_PROGRESS" }
-      : { permalink: `https://instagram.com/p/${u.pathname.split("/").pop()}` },
+      : permalinkFails ? { status: 500, body: { error: { message: "temporarily unavailable" } } } : { permalink: `https://instagram.com/p/${u.pathname.split("/").pop()}` },
     "POST /222/media": (u, init) => igFails ? { status: 400, body: { error: { message: `IG says no ${TOKEN}`, code: 9004 } } } : ({ id: `c${++nextId}` }),
     "POST /222/media_publish": () => ({ id: `${++nextId}` }),
   });
@@ -116,6 +116,11 @@ function graphFor({ igFails = false, pollsBeforeFinished = 2 } = {}) {
   assert.ok(media.slice(0, 3).every((m) => m.get("is_carousel_item") === "true"));
   assert.equal(media[3].get("media_type"), "CAROUSEL");
   assert.equal(media[3].get("children").split(",").length, 3);
+  // Final review: published, then the permalink read fails → still a success (a retry would post it twice)
+  g = graphFor({ permalinkFails: true }); c = meta.metaClient(cfg, g.f, noSleep);
+  r = await c.publishInstagram({ text: "IG once", images: [img(1)] });
+  assert.ok(r.id && r.url, "published counts even without its permalink");
+  assert.equal(g.calls.filter((x) => x.path === "/222/media_publish").length, 1);
   // a container that never finishes → an error after 60 s worth of polls
   g = graphFor({ pollsBeforeFinished: 1e9 }); c = meta.metaClient(cfg, g.f, noSleep);
   await assert.rejects(c.publishInstagram({ text: "x", images: [img(1)] }), /FINISHED|60/);

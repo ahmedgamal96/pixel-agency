@@ -14,6 +14,7 @@ export interface Action {
   result?: { text: string; links: string[] };
   error?: string;
   tries: number; triedAt?: number;
+  retry?: boolean; // a failure is tried again on its own (its handler says so); set when asked
   progress?: Record<string, unknown>; // per-step results a handler stores as it goes (a restart does not repeat them)
 }
 
