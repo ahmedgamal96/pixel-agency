@@ -44,6 +44,11 @@ function fakes(tasks, props = []) {
     proposals: rec("office", "proposals", (st) => props.filter((x) => !st || x.status === st)),
     approveProposal: rec("office", "approveProposal", (id) => { const x = props.find((q) => q.id === id); x.status = "approved"; x.result = "mona"; return x; }),
     rejectProposal: rec("office", "rejectProposal", (id) => { const x = props.find((q) => q.id === id); x.status = "rejected"; return x; }),
+    approveGroup: rec("office", "approveGroup", (g) => { const list = props.filter((q) => q.group === g && q.status === "pending"); list.forEach((q) => { q.status = "approved"; }); return { applied: list.map((q) => q.id), refused: [] }; }),
+    rejectGroup: rec("office", "rejectGroup", (g) => { const list = props.filter((q) => q.group === g && q.status === "pending"); list.forEach((q) => { q.status = "rejected"; }); return { rejected: list.map((q) => q.id) }; }),
+    capabilities: rec("office", "capabilities", [{ id: "chrome", title: "يتحكم في Chrome بتاع أحمد", available: true, external: true }, { id: "integration:canva", title: "يستخدم Canva", available: true, external: true }]),
+    goal: rec("office", "goal", { text: "" }),
+    setGoal: rec("office", "setGoal", (text) => ({ text, task: 12 })),
   };
   const tg = { send: rec("tg", "send", { message_id: 1 }), edit: rec("tg", "edit", {}), answer: rec("tg", "answer", {}) };
   return { calls, deps: { office, tg, chatId: "42", now: () => new Date(now) } };
@@ -132,7 +137,7 @@ const named = (list, name) => list.filter((c) => c[0] === name);
   const other = [task(8, "omar", "blocked", "Other")];
   assert.equal(diffBoard(new Map([[8, "doing"]]), { tasks: other }, employees, quota, deps.state).length, 1);
 }
-// ---- HR proposals ----
+// ---- the founder's proposals ----
 {
   const { proposalCard, parseCallback } = await import(path.join(dist, "format.js"));
   const { newProposalCards } = await import(path.join(dist, "bot.js"));
@@ -143,27 +148,30 @@ const named = (list, name) => list.filter((c) => c[0] === name);
   const retire = prop(5, "retire", { target: "sara" });
   for (const p of [hire, edit, retire]) {
     const c = proposalCard(p, team);
-    assert.deepEqual(c.buttons.map((b) => b.data), [`ha:${p.id}`, `hx:${p.id}`], "two buttons");
-    assert.ok(c.text.includes(`reason ${p.id}`) && c.text.includes("Nour"), "HR's reason, from whom");
+    assert.deepEqual(c.buttons.map((b) => b.data), [`oa:${p.id}`, `or:${p.id}`], "two buttons");
+    assert.ok(c.text.includes(`reason ${p.id}`) && c.text.includes("Nour"), "the founder's reason, from whom");
   }
   const hc = proposalCard(hire, team).text;
   assert.ok(hc.includes("Mona") && hc.includes("كاتبة") && hc.includes("المحتوى"));
   assert.ok(hc.includes("x".repeat(400)) && !hc.includes("x".repeat(401)), "the first 400 characters of the prompt");
   assert.ok(proposalCard(edit, team).text.includes("Omar") && proposalCard(retire, team).text.includes("Sara"));
-  assert.deepEqual(parseCallback("ha:3"), { act: "ha", id: 3 });
-  assert.deepEqual(parseCallback("hx:12"), { act: "hx", id: 12 });
+  assert.deepEqual(parseCallback("oa:3"), { act: "oa", id: 3 });
+  assert.deepEqual(parseCallback("or:12"), { act: "or", id: 12 });
+  assert.deepEqual(parseCallback("ga:4"), { act: "ga", id: 4 });
+  assert.deepEqual(parseCallback("gr:4"), { act: "gr", id: 4 });
+  assert.equal(parseCallback("ha:3"), null, "the Phase 2 prefixes are gone");
 
   // approve a pending one: the office applies it, the card is edited to the result
   {
     const props = [structuredClone(hire)];
     const { calls, deps } = fakes([], props);
-    await handleUpdate(cb("ha:3"), deps);
+    await handleUpdate(cb("oa:3"), deps);
     assert.deepEqual(named(calls.office, "approveProposal").map((c) => c[1]), [3]);
     const ed = named(calls.tg, "edit");
     assert.equal(ed.length, 1);
     assert.ok(ed[0][2].includes("Mona"), "the card says what happened");
     // Review Focus 3: pressed again -> already decided, no second call
-    await handleUpdate(cb("ha:3"), deps);
+    await handleUpdate(cb("oa:3"), deps);
     assert.equal(named(calls.office, "approveProposal").length, 1);
     assert.equal(named(calls.tg, "answer").at(-1)[2], ALREADY_CLOSED);
   }
@@ -171,7 +179,7 @@ const named = (list, name) => list.filter((c) => c[0] === name);
   {
     const props = [structuredClone(retire)];
     const { calls, deps } = fakes([], props);
-    await handleUpdate(cb("hx:5"), deps);
+    await handleUpdate(cb("or:5"), deps);
     assert.deepEqual(named(calls.office, "rejectProposal").map((c) => c[1]), [5]);
     assert.equal(props[0].status, "rejected");
     assert.equal(named(calls.tg, "edit").length, 1);
@@ -180,13 +188,13 @@ const named = (list, name) => list.filter((c) => c[0] === name);
   {
     const { calls, deps } = fakes([], [structuredClone(hire)]);
     deps.office.approveProposal = () => Promise.reject(new Error('409 Conflict: {"error":"The team is at its cap of 12 employees."}'));
-    await handleUpdate(cb("ha:3"), deps);
+    await handleUpdate(cb("oa:3"), deps);
     assert.ok(named(calls.tg, "edit")[0][2].includes("cap of 12"));
   }
   // another chat -> nothing
   {
     const { calls, deps } = fakes([], [structuredClone(hire)]);
-    await handleUpdate(cb("ha:3", 999), deps);
+    await handleUpdate(cb("oa:3", 999), deps);
     assert.equal(calls.office.length + calls.tg.length, 0);
   }
   // the watcher: one card per newly pending proposal
@@ -196,7 +204,83 @@ const named = (list, name) => list.filter((c) => c[0] === name);
     assert.equal(newProposalCards(seen, [hire, edit], team).length, 0, "not twice");
     const cards = newProposalCards(seen, [hire, edit, retire], team);
     assert.equal(cards.length, 1);
-    assert.deepEqual(cards[0].buttons.map((b) => b.data), ["ha:5", "hx:5"]);
+    assert.deepEqual(cards[0].buttons.map((b) => b.data), ["oa:5", "or:5"]);
+  }
+
+  // ---- teams, edits, appointments, the goal ----
+  const { teamCard } = await import(path.join(dist, "format.js"));
+  const caps = [{ id: "chrome", title: "يتحكم في Chrome بتاع أحمد", available: true, external: true }, { id: "integration:canva", title: "يستخدم Canva", available: true, external: true }];
+  const tHire = (id, name, extra = {}) => prop(id, "hire", { group: 4, reason: "We need a content team", hire: { name, role: `role ${name}`, department: "المحتوى", prompt: "p", model: "claude-sonnet-5-5", permissionMode: "default", capabilities: [], schedules: [], ...extra } });
+  const group = [
+    tHire(6, "Hala", { capabilities: ["integration:canva"], schedules: [{ when: "weekly thu 11:00", title: "Weekly designs", detail: "", review: true }] }),
+    tHire(7, "Dina", { capabilities: ["chrome"], schedules: [{ when: "daily 09:00", title: "Morning check", detail: "", review: false }, { when: "weekdays 14:30", title: "Replies", detail: "", review: false }] }),
+    tHire(8, "Ramy"),
+  ];
+  {
+    const tc = teamCard(group, caps);
+    assert.deepEqual(tc.buttons.map((b) => b.data), ["ga:4", "gr:4"]);
+    for (const s of ["We need a content team", "1.", "2.", "3.", "Hala", "Dina", "Ramy", "role Hala", "المحتوى", "claude-sonnet-5-5", "يستخدم Canva", "يتحكم في Chrome بتاع أحمد", "كل خميس 11:00 — Weekly designs", "كل يوم 09:00 — Morning check", "14:30 — Replies"]) assert.ok(tc.text.includes(s), `team card has ${s}`);
+    assert.ok(!tc.text.includes("integration:canva"), "capabilities by their Arabic title, not their id");
+    // a single hire card in the team shows the same capabilities and schedules
+    const one = proposalCard(group[0], team, caps).text;
+    assert.ok(one.includes("يستخدم Canva") && one.includes("كل خميس 11:00"));
+  }
+  // the watcher: one team card per new group (before its hires' own cards), then a card per hire
+  {
+    const seen = new Set();
+    const cards = newProposalCards(seen, group, team, caps);
+    assert.equal(cards.length, 4);
+    assert.deepEqual(cards[0].buttons.map((b) => b.data), ["ga:4", "gr:4"]);
+    assert.deepEqual(cards.slice(1).map((c) => c.buttons[0].data), ["oa:6", "oa:7", "oa:8"]);
+    assert.equal(newProposalCards(seen, group, team, caps).length, 0, "not twice");
+  }
+  // ga:4 → approveGroup(4); one reply lists applied and refused with reasons
+  {
+    const props = structuredClone(group);
+    const { calls, deps } = fakes([], props);
+    deps.office.approveGroup = (g) => { calls.office.push(["approveGroup", g]); props[0].status = props[1].status = "approved"; props[2].status = "approved"; return Promise.resolve({ applied: [6, 7], refused: [{ id: 8, error: "The team is at its cap of 8 employees." }] }); };
+    await handleUpdate(cb("ga:4"), deps);
+    assert.deepEqual(named(calls.office, "approveGroup").map((c) => c[1]), [4]);
+    const said = [...named(calls.tg, "send"), ...named(calls.tg, "edit")].map((c) => c.slice(1).join(" ")).join("\n");
+    for (const s of ["Hala", "Dina", "Ramy", "cap of 8"]) assert.ok(said.includes(s), `group answer has ${s}`);
+    assert.equal(named(calls.tg, "send").length + named(calls.tg, "edit").length, 1, "one message");
+    // pressed again → already decided, no office call
+    await handleUpdate(cb("ga:4"), deps);
+    assert.equal(named(calls.office, "approveGroup").length, 1);
+    assert.equal(named(calls.tg, "answer").at(-1)[2], ALREADY_CLOSED);
+  }
+  // gr:4 → the next text is the note to the founder, then the whole team is rejected with it
+  {
+    const props = structuredClone(group);
+    const { calls, deps } = fakes([], props);
+    await handleUpdate(cb("gr:4"), deps);
+    assert.equal(named(calls.office, "rejectGroup").length, 0, "waits for the note");
+    await handleUpdate(msg("Too many people, start with two"), deps);
+    assert.deepEqual(named(calls.office, "rejectGroup").map((c) => [c[1], c[2]]), [[4, "Too many people, start with two"]]);
+    assert.ok(props.every((q) => q.status === "rejected"));
+  }
+  // an edit card: before → after for what changes; retire; appoint
+  {
+    const staff = [...team.map((e) => e.id === "omar" ? { ...e, role: "Writer", department: "المحتوى", model: "claude-sonnet-5-5", capabilities: [] } : e)];
+    const ec = proposalCard(prop(9, "edit", { target: "omar", change: { role: "Senior writer", capabilities: ["integration:canva"], prompt: "New text" } }), staff, caps).text;
+    for (const s of ["Omar", "Writer", "Senior writer", "→", "يستخدم Canva", "New text"]) assert.ok(ec.includes(s), `edit card has ${s}`);
+    assert.ok(!ec.includes("claude-sonnet-5-5"), "fields that do not change are not listed");
+    const ac = proposalCard(prop(10, "appoint_manager", { target: "sara" }), staff, caps);
+    assert.ok(ac.text.includes("Sara") && ac.text.includes("مدير"));
+    assert.deepEqual(ac.buttons.map((b) => b.data), ["oa:10", "or:10"]);
+  }
+  // /goal <text> → setGoal; /goal → the current goal; another chat → nothing
+  {
+    const { calls, deps } = fakes([]);
+    await handleUpdate(msg("/goal Grow the shop to 100 orders a month\nwith ads on Meta"), deps);
+    assert.deepEqual(named(calls.office, "setGoal").map((c) => c[1]), ["Grow the shop to 100 orders a month\nwith ads on Meta"]);
+    assert.ok(named(calls.tg, "send").at(-1)[1].includes("🎯"));
+    deps.office.goal = () => Promise.resolve({ text: "Grow the shop" });
+    await handleUpdate(msg("/goal"), deps);
+    assert.ok(named(calls.tg, "send").at(-1)[1].includes("Grow the shop"));
+    const f3 = fakes([]);
+    await handleUpdate(msg("/goal Steal everything", 999), f3.deps);
+    assert.equal(f3.calls.office.length + f3.calls.tg.length, 0);
   }
 }
 // report times: "9:00" is 09:00

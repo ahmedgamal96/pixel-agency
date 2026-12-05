@@ -321,6 +321,12 @@ fs.rmSync(home, { recursive: true, force: true });
     const capsText = (await call("f", "list_capabilities", {})).text;
     assert.match(capsText, /integration:canva/);
     assert.match(capsText, /chrome/);
+    // the bot's view of the same list, and each employee's capabilities
+    const capList = await get("/capabilities");
+    assert.equal(capList[0].id, "chrome");
+    assert.equal(capList.find((c) => c.id === "integration:canva")?.available, true, "connected → available");
+    assert.equal(capList.find((c) => c.id === "integration:github")?.available, false, "not connected → listed, not available");
+    assert.deepEqual((await get("/employees")).find((e) => e.id === "x").capabilities, []);
 
     // a team of 4
     const hire = (name, role, extra = {}) => ({ name, role, department: "المحتوى", prompt: `You are ${name}.`, ...extra });

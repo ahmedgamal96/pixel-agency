@@ -1,11 +1,12 @@
 import type { Task } from "../server/board.js";
 import type { Quota, Window } from "../server/quota.js";
-import type { Proposal } from "../server/org.js";
+import type { Proposal, HireSpec, ScheduleSpec, Change } from "../server/org.js";
+import type { Capability } from "../server/capabilities.js";
 
 // What the bot says. Pure: boards, quotas and clocks come in, text and button payloads go out. The bot has one reader
 // (Ahmed), so the Arabic texts live here instead of in locales/.
 
-export interface Member { id: string; name: string; department?: string | null }
+export interface Member { id: string; name: string; department?: string | null; role?: string; model?: string | null; capabilities?: string[] }
 export interface BoardView { tasks: Task[] }
 export interface Button { text: string; data: string }
 
@@ -82,21 +83,70 @@ export function problemCard(task: Task | null, quota: Quota): string {
   return `⚠️ مهمة #${task.id} «${task.title}» واقفة.${note ? `\n${note}` : ""}${task.limitWaitUntil ? `\nهتبدأ تاني لوحدها الساعة ${hhmm(task.limitWaitUntil)}.` : ""}`;
 }
 
-export type CallbackAct = "ap" | "rj" | "sb" | "ha" | "hx";
-// ap / rj / sb: a task in review (approve, reject, send back); ha / hx: an HR proposal (approve, reject)
+export type CallbackAct = "ap" | "rj" | "sb" | "oa" | "or" | "ga" | "gr";
+// ap / rj / sb: a task in review (approve, reject, send back); oa / or: one founder proposal; ga / gr: a whole team (its group)
 export const parseCallback = (data: string): { act: CallbackAct; id: number } | null => {
-  const m = /^(ap|rj|sb|ha|hx):(\d+)$/.exec(data ?? "");
+  const m = /^(ap|rj|sb|oa|or|ga|gr):(\d+)$/.exec(data ?? "");
   return m ? { act: m[1] as CallbackAct, id: Number(m[2]) } : null;
 };
 
-// An HR proposal for Ahmed: what, for whom, HR's reason, and for a hire the start of the instructions.
-export function proposalCard(p: Proposal, names: Member[]): { text: string; buttons: Button[] } {
+const DAY_AR: Record<string, string> = { sat: "سبت", sun: "حد", mon: "اتنين", tue: "تلات", wed: "أربع", thu: "خميس", fri: "جمعة" };
+// "weekly thu 11:00" → "كل خميس 11:00"; "daily 09:00" → "كل يوم 09:00"; "weekdays 09:00" → "أيام الشغل (الحد–الخميس) 09:00"
+export function whenWords(when: string): string {
+  const m = /^\s*(daily|weekdays|weekly\s+([a-z]{3}))\s+(\d{1,2}):(\d{2})\s*$/i.exec(when ?? "");
+  if (!m) return when;
+  const at = `${m[3].padStart(2, "0")}:${m[4]}`, kind = m[1].toLowerCase();
+  if (kind === "daily") return `كل يوم ${at}`;
+  if (kind === "weekdays") return `أيام الشغل (الحد–الخميس) ${at}`;
+  return `كل ${DAY_AR[m[2].toLowerCase()] ?? m[2]} ${at}`;
+}
+const capsWords = (ids: string[] | undefined, caps: Capability[]) => ids?.length ? ids.map((id) => caps.find((c) => c.id === id)?.title ?? id).join("، ") : "ولا حاجة";
+const scheduleLines = (list: ScheduleSpec[] | undefined, pad = "") => (list ?? []).map((x) => `${pad}🗓 ${whenWords(x.when)} — ${x.title}${x.review ? " (مستنية موافقتك)" : ""}`);
+const clip = (v: string, n = 400) => v.length > n ? `${v.slice(0, n)}…` : v;
+
+function hireLines(h: HireSpec, caps: Capability[], pad = ""): string[] {
+  return [
+    `${pad}الوظيفة: ${h.role} — القسم: ${h.department}`,
+    `${pad}الموديل: ${h.model ?? "الافتراضي"}${h.fallbackModel ? ` (البديل: ${h.fallbackModel})` : ""}`,
+    `${pad}الصلاحيات: ${capsWords(h.capabilities, caps)}`,
+    ...scheduleLines(h.schedules, pad),
+  ];
+}
+
+// An edit: one line per field that changes, before → after (the instructions only as the new text).
+function changeLines(c: Change, now: Member | undefined, caps: Capability[]): string[] {
+  const out: string[] = [];
+  const arrow = (label: string, before: string | undefined | null, after: string) => out.push(`${label}: ${before || "—"} → ${after}`);
+  if (c.role !== undefined) arrow("الوظيفة", now?.role, c.role);
+  if (c.department !== undefined) arrow("القسم", now?.department, c.department);
+  if (c.model !== undefined) arrow("الموديل", now?.model, c.model);
+  if (c.fallbackModel !== undefined) out.push(`الموديل البديل: → ${c.fallbackModel || "مفيش"}`);
+  if (c.capabilities !== undefined) arrow("الصلاحيات", capsWords(now?.capabilities, caps), capsWords(c.capabilities, caps));
+  if (c.schedules !== undefined) out.push(c.schedules.length ? "المواعيد الجديدة (بدل القديمة):" : "المواعيد: هتتلغي كلها", ...scheduleLines(c.schedules, "  "));
+  if (c.prompt !== undefined) out.push("", `التعليمات الجديدة: ${clip(c.prompt)}`);
+  return out;
+}
+
+// One founder proposal for Ahmed: what, for whom, the founder's reason, and what exactly changes.
+export function proposalCard(p: Proposal, names: Member[], caps: Capability[] = []): { text: string; buttons: Button[] } {
   const who = nameOf(names, p.by), target = nameOf(names, p.target ?? "");
-  const head = p.kind === "hire" ? "تعيين موظف جديد" : p.kind === "edit" ? `تعديل تعليمات ${target}` : `إنهاء خدمة ${target}`;
-  const lines = [`🧑‍💼 اقتراح HR #${p.id} من ${who}: ${head}`];
-  if (p.kind === "hire" && p.hire) lines.push(`الاسم: ${p.hire.name}`, `الوظيفة: ${p.hire.role} — القسم: ${p.hire.department}`);
+  const head = p.kind === "hire" ? "تعيين موظف جديد" : p.kind === "edit" ? `تعديل ${target}` : p.kind === "retire" ? `إنهاء خدمة ${target}` : `تعيين ${target} مدير`;
+  const lines = [`🧑‍💼 اقتراح المؤسِّس #${p.id} من ${who}: ${head}`];
+  if (p.kind === "hire" && p.hire) lines.push(`الاسم: ${p.hire.name}`, ...hireLines(p.hire, caps));
+  if (p.kind === "edit" && p.change) lines.push(...changeLines(p.change, names.find((m) => m.id === p.target), caps));
   lines.push("", `السبب: ${p.reason}`);
-  const prompt = p.kind === "hire" ? p.hire?.prompt : p.kind === "edit" ? p.change?.prompt : undefined;
-  if (prompt) lines.push("", `التعليمات${p.kind === "edit" ? " الجديدة" : ""}: ${prompt.slice(0, 400)}${prompt.length > 400 ? "…" : ""}`);
-  return { text: lines.join("\n"), buttons: [{ text: "✅ موافق", data: `ha:${p.id}` }, { text: "❌ رفض", data: `hx:${p.id}` }] };
+  if (p.kind === "hire" && p.hire?.prompt) lines.push("", `التعليمات: ${clip(p.hire.prompt)}`);
+  return { text: lines.join("\n"), buttons: [{ text: "✅ موافق", data: `oa:${p.id}` }, { text: "❌ رفض", data: `or:${p.id}` }] };
+}
+
+// A team the founder proposed in one go: the reason once, then every hire. Approve all / reject all; each hire also has its own card.
+export function teamCard(group: Proposal[], caps: Capability[]): { text: string; buttons: Button[] } {
+  const g = group[0]?.group ?? 0;
+  const lines = [`👥 فريق مقترح من المؤسِّس (${group.length} ${group.length > 2 && group.length < 11 ? "موظفين" : "موظف"})`, "", `السبب: ${group[0]?.reason ?? ""}`];
+  group.forEach((p, i) => {
+    if (!p.hire) return;
+    lines.push("", `${i + 1}. ${p.hire.name} (#${p.id})`, ...hireLines(p.hire, caps, "   "));
+  });
+  lines.push("", "تقدر توافق على الكل مرة واحدة، أو ترفض واحد بس من الكارت بتاعه.");
+  return { text: lines.join("\n"), buttons: [{ text: "✅ وافق على الكل", data: `ga:${g}` }, { text: "❌ ارفض الكل", data: `gr:${g}` }] };
 }

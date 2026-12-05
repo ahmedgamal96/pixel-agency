@@ -690,7 +690,7 @@ app.use(express.static(path.join(PKG_ROOT, "web")));
 
 function publicInfo(e: Employee) {
   const { id, name, role, color, look, officeId } = e.cfg;
-  return { id, office: officeId, name, role, color, look, engine: e.engine, status: e.status, cost: e.cost, context: e.context, task: e.currentTask ?? null, model: e.model ?? e.cfg.model ?? null, sickUntil: e.sickUntil || undefined, manager: !!e.cfg.manager, founder: !!e.cfg.founder, department: e.cfg.department ?? null, queued: e.queue.length, compacting: e.isCompacting,
+  return { id, office: officeId, name, role, color, look, engine: e.engine, status: e.status, cost: e.cost, context: e.context, task: e.currentTask ?? null, model: e.model ?? e.cfg.model ?? null, sickUntil: e.sickUntil || undefined, manager: !!e.cfg.manager, founder: !!e.cfg.founder, department: e.cfg.department ?? null, capabilities: e.cfg.capabilities ?? [], queued: e.queue.length, compacting: e.isCompacting,
     pendingAsks: e.pendingAsks, unread: unreadOf(e) };
 }
 // Answers of an employee the boss has not seen yet; kept in the office state so a reload does not forget them.
@@ -1509,6 +1509,12 @@ r.post("/org/groups/:group/reject", (req: OReq, res) => {
   saveOrg(o, doc);
   for (const p of list) decided(o, p);
   res.json({ rejected: list.map((p) => p.id) });
+});
+// What the founder may give an employee (the bot shows them by title on its cards).
+r.get("/capabilities", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  res.json(capabilitiesNow());
 });
 // the Phase 2 addresses, for one release
 r.all(/^\/hr\/proposals(.*)$/, (req: OReq, res) => res.redirect(308, req.originalUrl.replace("/hr/proposals", "/org/proposals")));
