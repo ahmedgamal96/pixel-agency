@@ -462,7 +462,7 @@ function tick(o: OfficeRt, now = new Date()) {
   for (const k of o.board.tasks) {
     if (k.status !== "blocked" || k.limitWaitUntil === undefined || k.limitWaitUntil > now.getTime()) continue;
     o.board.updateTask(k.id, { status: "todo" }, "system");
-    o.board.markTask(k.id, { limitWaitUntil: null });
+    o.board.markTask(k.id, { limitWaitUntil: null, switches: 0, model: null }); // a reset came: start over on the primary, with switches again
     launch(o, k);
   }
   // (c) the night window: the Mac stays awake (caffeinate) so nightly work runs

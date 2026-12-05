@@ -30,6 +30,7 @@ install_one() { # name, command
   echo "Installed $label (logs: $LOGS/$name.log)"
 }
 
-install_one office "set -a; source $ENV_FILE; set +a; exec $NODE $REPO/bin/pixel-office.js --global --no-open"
+# the office gets no env file: the bot token must not reach the office or the employees it starts
+install_one office "exec $NODE $REPO/bin/pixel-office.js --global --no-open"
 install_one bot "set -a; source $ENV_FILE; set +a; exec $NODE $REPO/dist/telegram/bot.js"
 echo "Check: launchctl print $DOMAIN/com.doublebusiness.agency.office | grep state"

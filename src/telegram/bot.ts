@@ -38,11 +38,14 @@ export async function handleUpdate(update: Update, deps: Deps): Promise<void> {
   if (!text.startsWith("/") && state.awaitingNote !== undefined) {
     const id = state.awaitingNote;
     state.awaitingNote = undefined;
+    const k = (await deps.office.board()).tasks.find((x) => x.id === id);
+    if (!k || k.status !== "review") { await deps.tg.send(ALREADY_CLOSED); return; } // closed in the office meanwhile
     await deps.office.updateTask(id, { status: "todo", note: text });
     await deps.office.startTask(id);
     await deps.tg.send(`↩️ رجعت #${id} بالتعديل وبدأت تاني.`);
     return;
   }
+  if (text.startsWith("/")) state.awaitingNote = undefined; // a command ends a pending "send back"
   const [cmd, ...rest] = text.split(/\s+/);
   if (cmd === "/task") {
     const [owner, ...words] = rest;

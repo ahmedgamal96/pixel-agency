@@ -263,6 +263,7 @@ export class Board extends EventEmitter {
     if (patch.after) { const deps = [...new Set(patch.after)].filter((d) => d !== id && this.data.tasks.some((x) => x.id === d)); if (deps.length) task.after = deps; else delete task.after; }
     const edited = before !== JSON.stringify([task.title, task.detail, !!task.review, task.after ?? []]);
     if (task.status !== "todo") delete task.autoStart;
+    if (task.status !== prev) delete task.limitWaitUntil; // a park time never outlives the park (parkTask sets it after its own update)
     if (task.status === "done") { delete task.model; delete task.switches; delete task.limitWaitUntil; } // the next run starts on the primary
     if (patch.note?.trim()) task.notes.push({ ts: Date.now(), by, text: patch.note.trim().slice(0, 2000) });
     task.updated = Date.now();

@@ -10,7 +10,7 @@ export const UNKNOWN_RESET_WAIT_MS = 30 * 60e3; // both out and no reset time kn
 
 export type FallbackDecision = { kind: "switch"; model: string } | { kind: "wait"; until: number };
 
-const USAGE_LIMIT = /hit your (usage )?limit|usage limit|limit will reset/i;
+const USAGE_LIMIT = /hit your (usage )?limit|usage limit|limit will reset|(hour|weekly|session|opus|sonnet) limit reached/i;
 
 export function isUsageLimit(detail: string | undefined): boolean {
   if (!detail || isTransient(detail)) return false;

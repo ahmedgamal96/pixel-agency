@@ -37,7 +37,7 @@ fs.writeFileSync(path.join(home, "employees", "e1", "agent.md"), `---\nname: E1\
 const H = 3600e3, past = Date.now() - 60e3;
 fs.mkdirSync(path.join(home, "data"), { recursive: true });
 const task = (id, limitWaitUntil) => ({ id, title: `parked ${id}`, detail: "", owner: "e1", status: "blocked", createdBy: "user", created: past, updated: past, notes: [], limitWaitUntil });
-fs.writeFileSync(path.join(home, "data", "board.json"), JSON.stringify({ nextTask: 3, nextNote: 1, nextIdea: 1, tasks: [task(1, past), task(2, Date.now() + H)], notes: [], ideas: [] }));
+fs.writeFileSync(path.join(home, "data", "board.json"), JSON.stringify({ nextTask: 3, nextNote: 1, nextIdea: 1, tasks: [{ ...task(1, past), switches: 2, model: "gemini-2.5-flash" }, task(2, Date.now() + H)], notes: [], ideas: [] }));
 
 const port = 4900 + Math.floor(Math.random() * 90);
 const child = spawn(process.execPath, [path.resolve(import.meta.dirname, "..", "bin", "pixel-office.js"), "--global", "--no-open", "--port", String(port)], {
@@ -60,6 +60,8 @@ try {
   let ts = await board();
   assert.notEqual(ts.find((k) => k.id === 1).status, "blocked", "the parked task whose time came was started");
   assert.equal(ts.find((k) => k.id === 1).limitWaitUntil, undefined);
+  assert.ok(!ts.find((k) => k.id === 1).switches, "a resumed task gets its switches back");
+  assert.equal(ts.find((k) => k.id === 1).model, undefined, "a resumed task starts on the primary again");
   assert.equal(ts.find((k) => k.id === 2).status, "blocked");
   assert.equal(typeof ts.find((k) => k.id === 2).limitWaitUntil, "number");
 

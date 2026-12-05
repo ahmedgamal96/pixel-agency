@@ -98,4 +98,22 @@ const named = (list, name) => list.filter((c) => c[0] === name);
   const said = named(f2.calls.tg, "send").map((c) => c[1]).join("\n");
   assert.ok(said.includes("sara") && said.includes("omar"));
 }
+// send back, but the task was closed in the office meanwhile: the reply changes nothing
+{
+  const tasks = [task(7, "omar", "review", "Post")];
+  const { calls, deps } = fakes(tasks);
+  await handleUpdate(cb("sb:7"), deps);
+  tasks[0].status = "done";
+  await handleUpdate(msg("Make it shorter"), deps);
+  assert.equal(named(calls.office, "updateTask").length, 0);
+  assert.equal(named(calls.office, "startTask").length, 0);
+  assert.ok(named(calls.tg, "send").some((c) => c[1].includes(ALREADY_CLOSED)));
+}
+// the bot token stays out of the office process (its employees could read it): only the bot sources the env file
+{
+  const fs = (await import("node:fs")).default;
+  const sh = fs.readFileSync(path.resolve(import.meta.dirname, "install-launchd.sh"), "utf8");
+  const office = sh.split("\n").find((l) => l.startsWith("install_one office"));
+  assert.ok(office && !office.includes("ENV_FILE"), "the office does not source ~/.pixel-agency.env");
+}
 console.log("telegram ok");

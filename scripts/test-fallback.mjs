@@ -7,7 +7,7 @@ const dist = path.resolve(import.meta.dirname, "..", "dist", "server");
 const { isUsageLimit, decideFallback } = await import(path.join(dist, "fallback.js"));
 
 // usage limit vs other errors
-for (const s of ["You've hit your limit · resets 5pm", "You've hit your usage limit. Try again in 3 hours.", "Claude usage limit reached. Your limit will reset at 5pm"])
+for (const s of ["5-hour limit reached ∙ resets 3pm", "Weekly limit reached ∙ resets Mon 5pm", "Opus limit reached ∙ resets 9pm", "You've hit your limit · resets 5pm", "You've hit your usage limit. Try again in 3 hours.", "Claude usage limit reached. Your limit will reset at 5pm"])
   assert.equal(isUsageLimit(s), true, s);
 for (const s of ["exceeded retry limit, last status: 429 Too Many Requests", "401 Unauthorized", "prompt is too long", undefined])
   assert.equal(isUsageLimit(s), false, String(s));
@@ -106,6 +106,15 @@ async function runTask(env, until, settleMs) {
   assert.ok(r.task.limitWaitUntil > Date.now());
   assert.match(r.task.notes.at(-1).text, /\d{2}:\d{2}/);
   assert.equal(r.codex + r.gemini, 3, "the first try and two switches, never a third switch");
+}
+// a park time does not outlive the park: any status change clears it (a stale one would restart a task the boss stopped)
+{
+  const b = new Board(fs.mkdtempSync(path.join(home, "board-")));
+  const k = b.addTask("e1", "t", "d", "user");
+  b.updateTask(k.id, { status: "blocked" }, "system");
+  b.markTask(k.id, { limitWaitUntil: Date.now() + 3600e3 });
+  b.updateTask(k.id, { status: "doing" }, "user");
+  assert.equal(b.tasks[0].limitWaitUntil, undefined);
 }
 fs.rmSync(home, { recursive: true, force: true });
 console.log("fallback ok");
