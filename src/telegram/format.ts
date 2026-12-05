@@ -7,7 +7,7 @@ import type { Action } from "../server/approvals.js";
 // What the bot says. Pure: boards, quotas and clocks come in, text and button payloads go out. The bot has one reader
 // (Ahmed), so the Arabic texts live here instead of in locales/.
 
-export interface Member { id: string; name: string; department?: string | null; role?: string; model?: string | null; capabilities?: string[] }
+export interface Member { id: string; name: string; department?: string | null; role?: string; model?: string | null; capabilities?: string[]; founder?: boolean; manager?: boolean; status?: string }
 export interface BoardView { tasks: Task[] }
 export interface Button { text: string; data: string }
 
@@ -19,6 +19,25 @@ const STATUS: Record<string, string> = { todo: "مستنية", doing: "شغال�
 const hhmm = (ms: number) => { const d = new Date(ms); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
 const nameOf = (employees: Member[], id: string) => employees.find((e) => e.id === id)?.name ?? id;
 const lastNote = (k: Task) => k.notes[k.notes.length - 1]?.text.replace(/\s+/g, " ").slice(0, 300) ?? "";
+export const taskLine = (k: Task, employees: Member[]) => `#${k.id} ${k.title} — ${nameOf(employees, k.owner)} (${STATUS[k.status]})`;
+
+export function statusReport(board: BoardView, quota: Quota, employees: Member[]): string {
+  const out = [`📋 المكتب فيه ${employees.length} موظف`];
+  for (const state of ["doing", "todo", "review", "blocked", "done"] as const) {
+    const tasks = board.tasks.filter((k) => k.status === state).sort((a, b) => b.updated - a.updated);
+    out.push(`• ${STATUS[state]}: ${tasks.length}`);
+    for (const task of tasks.slice(0, 2)) out.push(`  ${taskLine(task, employees)}`);
+  }
+  return [...out, "", "القائمة: /tasks · الفريق: /employees · الموافقات: /approvals", "", "📊 الاستهلاك:", ...usageLines(quota)].join("\n");
+}
+
+export function taskDetail(task: Task, employees: Member[]): { text: string; buttons: Button[] } {
+  if (task.status === "review") return reviewCard(task, nameOf(employees, task.owner));
+  const buttons: Button[] = [];
+  if (task.status === "todo" || task.status === "blocked") buttons.push({ text: "▶️ ابدأ", data: `ts:${task.id}` });
+  if (task.status === "doing") buttons.push({ text: "⏹ وقف", data: `tx:${task.id}` });
+  return { text: [taskLine(task, employees), task.detail.slice(0, 2600), lastNote(task)].filter(Boolean).join("\n\n"), buttons };
+}
 
 function windowLine(label: string, w: Window | null | undefined): string | undefined {
   if (!w) return undefined;
@@ -84,11 +103,11 @@ export function problemCard(task: Task | null, quota: Quota): string {
   return `⚠️ مهمة #${task.id} «${task.title}» واقفة.${note ? `\n${note}` : ""}${task.limitWaitUntil ? `\nهتبدأ تاني لوحدها الساعة ${hhmm(task.limitWaitUntil)}.` : ""}`;
 }
 
-export type CallbackAct = "ap" | "rj" | "sb" | "oa" | "or" | "ga" | "gr" | "xa" | "xr" | "xs";
+export type CallbackAct = "ap" | "rj" | "sb" | "oa" | "or" | "ga" | "gr" | "xa" | "xr" | "xs" | "ts" | "tx";
 // ap / rj / sb: a task in review (approve, reject, send back); oa / or: one founder proposal; ga / gr: a whole team (its group);
 // xa / xr / xs: a request through the approval gate (approve, reject, send back)
 export const parseCallback = (data: string): { act: CallbackAct; id: number; ref?: string } | null => {
-  const m = /^(ap|rj|sb|oa|or|ga|gr|xa|xr|xs):(\d+)(?::([a-f0-9]{24}))?$/.exec(data ?? "");
+  const m = /^(ap|rj|sb|oa|or|ga|gr|xa|xr|xs|ts|tx):(\d+)(?::([a-f0-9]{24}))?$/.exec(data ?? "");
   return m ? { act: m[1] as CallbackAct, id: Number(m[2]), ...(m[3] ? { ref: m[3] } : {}) } : null;
 };
 
@@ -133,7 +152,7 @@ function changeLines(c: Change, now: Member | undefined, caps: Capability[]): st
 export function proposalCard(p: Proposal, names: Member[], caps: Capability[] = []): { text: string; buttons: Button[] } {
   const who = nameOf(names, p.by), target = nameOf(names, p.target ?? "");
   const head = p.kind === "hire" ? "تعيين موظف جديد" : p.kind === "edit" ? `تعديل ${target}` : p.kind === "retire" ? `إنهاء خدمة ${target}` : `تعيين ${target} مدير`;
-  const lines = [`🧑‍💼 اقتراح المؤسِّس #${p.id} من ${who}: ${head}`];
+  const lines = [`🧑‍💼 ${p.delegated ? "اقتراح التوظيف" : "اقتراح المؤسِّس"} #${p.id} من ${who}: ${head}`];
   if (p.kind === "hire" && p.hire) lines.push(`الاسم: ${p.hire.name}`, ...hireLines(p.hire, caps));
   if (p.kind === "edit" && p.change) lines.push(...changeLines(p.change, names.find((m) => m.id === p.target), caps));
   lines.push("", `السبب: ${p.reason}`);
@@ -144,7 +163,8 @@ export function proposalCard(p: Proposal, names: Member[], caps: Capability[] = 
 // A team the founder proposed in one go: the reason once, then every hire. Approve all / reject all; each hire also has its own card.
 export function teamCard(group: Proposal[], caps: Capability[]): { text: string; buttons: Button[] } {
   const g = group[0]?.group ?? 0;
-  const lines = [`👥 فريق مقترح من المؤسِّس (${group.length} ${group.length > 2 && group.length < 11 ? "موظفين" : "موظف"})`, "", `السبب: ${group[0]?.reason ?? ""}`];
+  const proposer = group[0]?.delegated ? "مسؤول التوظيف" : "المؤسِّس";
+  const lines = [`👥 فريق مقترح من ${proposer} (${group.length} ${group.length > 2 && group.length < 11 ? "موظفين" : "موظف"})`, "", `السبب: ${group[0]?.reason ?? ""}`];
   group.forEach((p, i) => {
     if (!p.hire) return;
     lines.push("", `${i + 1}. ${p.hire.name} (#${p.id})`, ...hireLines(p.hire, caps, "   "));

@@ -175,6 +175,9 @@ process.stdin.resume(); process.stdin.on("end", () => {
   const now = Date.now();
   const k = (id, owner, status) => ({ id, title: `t${id}`, detail: "", owner, status, createdBy: "user", created: now, updated: now, notes: [] });
   fs.mkdirSync(path.join(ohome, "data"), { recursive: true });
+  const key = "a".repeat(64);
+  fs.mkdirSync(path.join(ohome, "approvals"));
+  fs.writeFileSync(path.join(ohome, "approvals", "main.key"), key, { mode: 0o600 });
   fs.writeFileSync(path.join(ohome, "data", "board.json"), JSON.stringify({ nextTask: 4, nextNote: 1, nextIdea: 1, tasks: [k(1, "hr", "todo"), k(2, "a", "todo"), k(3, "b", "doing")], notes: [], ideas: [] }));
 
   const port = 4900 + Math.floor(Math.random() * 90);
@@ -196,7 +199,7 @@ process.stdin.resume(); process.stdin.on("end", () => {
     assert.deepEqual(roster0.filter((e) => e.founder).map((e) => e.id), ["hr"]);
     assert.match(log, /\bB\b.*founder|founder.*\bB\b/i, "a log line names the extra founder");
     assert.doesNotMatch(fs.readFileSync(path.join(ohome, "employees", "b", "agent.md"), "utf8"), /^(hr|founder):/m, "the extra one is written back without the flag");
-    const post = (p, body) => fetch(O + p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body ?? {}) });
+    const post = (p, body) => fetch(O + p, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${key}` }, body: JSON.stringify(body ?? {}) });
     const employees = async () => (await (await fetch(O + "/employees")).json());
     // a turn for HR and for A, so each gets its office-tools address
     for (const id of [1, 2]) assert.equal((await post(`/board/tasks/${id}/start`)).status, 200);
@@ -418,6 +421,44 @@ fs.rmSync(home, { recursive: true, force: true });
   finally { await off.stop(); }
 }
 console.log("org founder office ok");
+
+{
+  const { startOffice } = await import("./office-harness.mjs");
+  const { officeClient } = await import("../dist/telegram/api.js");
+  const off = await startOffice({ employees: { f: "founder: true\n", h: "capabilities: org.hr\n", m: "manager: true\n", x: "" } });
+  try {
+    const { O, api, approvalHeaders, get, post, call } = off;
+    const client = officeClient(new URL(api).origin, "main", approvalHeaders.authorization.slice(7));
+    const hire = (name, role) => ({ name, role, department: "Content", prompt: "Draft copy and hand it over for review.", reason: "Approved work needs that role" });
+    assert.ok((await call("h", "team_stats", {})).text.includes('"x"'));
+    assert.equal((await call("x", "team_stats", {})).isError, true);
+    assert.equal((await call("h", "propose_hire", { ...hire("Deputy", "HR"), capabilities: ["org.hr"] })).isError, true);
+    assert.equal((await call("h", "propose_change", { employee: "m", reason: "new role", change: { role: "new manager" } })).isError, true);
+    assert.equal((await call("h", "propose_retire", { employee: "x", reason: "r" })).isError, true);
+    assert.equal((await call("h", "propose_change", { employee: "x", reason: "clarify the handoff", change: { prompt: "Review every draft." } })).isError, false);
+    const [edit] = await client.proposals("pending");
+    assert.equal(edit.delegated, true);
+    assert.equal((await fetch(`${O}/org/proposals/${edit.id}/approve`, { method: "POST" })).status, 403);
+    await client.rejectProposal(edit.id, "Keep the original title");
+    assert.ok((await get("/board")).tasks.some(k => k.owner === "h" && /Keep the original title/.test(k.detail)));
+
+    assert.equal((await call("h", "propose_hire", hire("Writer", "Writer"))).isError, false);
+    const [first] = await client.proposals("pending");
+    assert.equal(first.by, "h");
+    assert.ok(!(await get("/employees")).some(e => e.role === "Writer"));
+    await client.approveProposal(first.id);
+    assert.ok((await get("/employees")).some(e => e.role === "Writer"));
+
+    assert.equal((await call("h", "propose_hire", hire("Designer", "Designer"))).isError, false);
+    const [second] = await client.proposals("pending");
+    assert.equal((await call("f", "propose_change", { employee: "h", reason: "Delegate moved teams", change: { capabilities: [] } })).isError, false);
+    const revoke = (await client.proposals("pending")).find(p => p.target === "h");
+    await client.approveProposal(revoke.id);
+    assert.equal((await post(`/org/proposals/${second.id}/approve`, {})).status, 409);
+    assert.ok(!(await get("/employees")).some(e => e.role === "Designer"));
+  } finally { await off.stop(); }
+}
+console.log("org staffing delegation ok");
 
 // final review: proposals left pending in a Phase 2 hr.json still apply after the upgrade
 {

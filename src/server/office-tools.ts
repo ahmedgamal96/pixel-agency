@@ -7,7 +7,7 @@ import fs from "node:fs";
 import { writeFileAtomicSync } from "./fsutil.js";
 import { t } from "./runtime.js";
 import type { Proposal, teamStats } from "./org.js";
-import type { Capability } from "./capabilities.js";
+import { canStaffOffice, type Capability } from "./capabilities.js";
 import type { Action } from "./approvals.js";
 import { lastCustomerId, windowOpen, type Thread } from "./inbox.js";
 import type { InsightsReport } from "./meta.js";
@@ -76,6 +76,7 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
   const taskLine = (k: Task) => `#${k.id} [${k.status}] ${k.title} — ${nameOf(k.owner)}${k.after?.length ? ` (${t("server.board.afterTag")} ${k.after.map((d) => "#" + d).join(", ")})` : ""}${k.notes.length ? ` (${t("server.board.lastNote")}: ${k.notes[k.notes.length - 1].text.slice(0, 160)})` : ""}`;
   const notManager = () => text(t("server.board.managerOnly"), true);
   const notFounder = () => text(t("server.org.founderOnly"), true);
+  const notStaffing = () => text(t("server.org.staffingOnly"), true);
   const proposed = (r: Proposed) => (r.ok ? text(r.group !== undefined ? t("server.org.proposedTeam", { ids: r.ids.map((x) => "#" + x).join(", "), group: r.group }) : t("server.org.proposed", { id: r.ids[0] })) : text(r.error, true));
   const who = (name: string) => { const key = slug(name); return colleagues.list().find((e) => e.cfg.id === key || slug(e.cfg.name) === key)?.cfg.id ?? name; };
   const proposalLine = (p: Proposal) => `#${p.id}${p.group !== undefined ? ` (team ${p.group})` : ""} [${p.status}] ${p.kind} — ${p.hire ? `${p.hire.name} (${p.hire.role}, ${p.hire.department})` : nameOf(p.target ?? "")} — ${p.reason.replace(/\s+/g, " ").slice(0, 200)}${p.result ? ` → ${p.result}` : ""}`;
@@ -171,26 +172,26 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
         const list = colleagues.myRequests(self, status);
         return text(list.length ? list.slice(-30).map(actionLine).join("\n") : t("server.actions.none"));
       }),
-      // ---- the founder: only the office's founder (cfg.founder) may use these ----
+      // ---- staffing: the founder can delegate review and hiring proposals to HR ----
       tool("read_goal", t("server.org.goalDesc"), {}, async () => {
-        if (!self.cfg.founder) return notFounder();
+        if (!canStaffOffice(self.cfg)) return notStaffing();
         return text(colleagues.goal() || t("server.org.noGoal"));
       }),
       tool("list_capabilities", t("server.org.listCapsDesc"), {}, async () => {
-        if (!self.cfg.founder) return notFounder();
+        if (!canStaffOffice(self.cfg)) return notStaffing();
         return text(colleagues.capabilities().map((c) => `- ${c.id} — ${c.title}${c.external ? " [external]" : ""}${c.available ? "" : ` [NOT available: ${c.why ?? "not set up"}]`}: ${c.description}`).join("\n"));
       }),
       tool("team_stats", t("server.org.statsDesc"), { days: z.number().optional().describe(t("server.org.daysDesc")) }, async ({ days }) => {
-        if (!self.cfg.founder) return notFounder();
+        if (!canStaffOffice(self.cfg)) return notStaffing();
         const st = colleagues.stats(Math.min(90, Math.max(1, Math.round(days ?? 7))));
         return text(JSON.stringify({ ...st, members: st.members.map((m) => ({ ...m, lastActive: m.lastActive ? new Date(m.lastActive).toISOString().slice(0, 16) : null })) }, null, 1));
       }),
       tool("propose_team", t("server.org.teamDesc"), { reason: z.string().describe(t("server.org.reasonDesc")), hires: z.array(z.object(hireShape)).min(1).max(12) }, async ({ reason, hires }) => {
-        if (!self.cfg.founder) return notFounder();
+        if (!canStaffOffice(self.cfg)) return notStaffing();
         return proposed(colleagues.proposeTeam(self, hires.map((h) => ({ kind: "hire", reason, hire: hireOf(h) }))));
       }),
       tool("propose_hire", t("server.org.hireDesc"), { ...hireShape, reason: z.string().describe(t("server.org.reasonDesc")) }, async (h) => {
-        if (!self.cfg.founder) return notFounder();
+        if (!canStaffOffice(self.cfg)) return notStaffing();
         return proposed(colleagues.propose(self, { kind: "hire", reason: h.reason, hire: hireOf(h) }));
       }),
       tool("propose_change", t("server.org.changeDesc"), {
@@ -201,7 +202,7 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
           capabilities: z.array(z.string()).optional().describe(t("server.org.capsDesc")), schedules: z.array(scheduleSchema).optional(),
         }),
       }, async ({ employee, reason, change }) => {
-        if (!self.cfg.founder) return notFounder();
+        if (!canStaffOffice(self.cfg)) return notStaffing();
         const { fallback_model, ...rest } = change;
         return proposed(colleagues.propose(self, { kind: "edit", reason, target: who(employee), change: { ...rest, ...(fallback_model !== undefined ? { fallbackModel: fallback_model } : {}) } }));
       }),
@@ -214,7 +215,7 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
         return proposed(colleagues.propose(self, { kind: "appoint_manager", reason, target: who(employee) }));
       }),
       tool("list_proposals", t("server.org.listDesc"), { status: z.enum(["pending", "approved", "rejected"]).optional() }, async ({ status }) => {
-        if (!self.cfg.founder) return notFounder();
+        if (!canStaffOffice(self.cfg)) return notStaffing();
         const list = colleagues.proposals(status);
         return text(list.length ? list.slice(-50).map(proposalLine).join("\n") : t("server.org.none"));
       }),

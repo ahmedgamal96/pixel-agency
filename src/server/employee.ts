@@ -171,6 +171,7 @@ const HISTORY_SLACK = 200;
 
 // Where a message is delivered: the employee's chat session, the running board task's own session, or the throw-away refresh session.
 type Target = "chat" | "task" | "side";
+export type DirectChatResult = { reply: string; model?: string; issue?: "busy" | "approval" | "unanswered" };
 // A boss message waiting for the running turn to end. It is already in the chat history (flagged `queued`) so the boss sees it.
 interface QueuedBoss { id: string; text: string; ts: number; auto: boolean; images?: ImageInput[]; files?: string[]; entry: ChatMessage; ideaId?: number }
 // What the client is told about the queue. `task`: the task session it will go to (never for a message about an idea).
@@ -223,6 +224,8 @@ export class Employee extends EventEmitter {
   private unanswered: SDKUserMessage[] = []; // delivered in the turn that is running now and not answered yet
   private turnOpen = false;                  // a delivered message has not had its result yet
   private turnEndWaiters: Array<() => void> = [];
+  private directChat?: { resolve: (reply: DirectChatResult) => void; switched: boolean };
+  private chatFallback?: { primary: string; model: string };
   private recovered = false;
   private retry?: { key: string; replay: SDKUserMessage[]; timer: NodeJS.Timeout }; // a task turn that failed for a passing reason, tried again after a wait
   private retries = new Map<string, number>(); // session key -> retries used since its last good turn
@@ -260,6 +263,7 @@ export class Employee extends EventEmitter {
     this.history = store.loadHistory(cfg.id);
     if (this.trimHistory()) store.saveHistory(cfg.id, this.history);
     this.sessionId = store.getSession(cfg.id);
+    this.chatFallback = store.getMeta(cfg.id, "chatFallback");
     this.cost = store.getMeta<number>(cfg.id, "cost") ?? 0;
     this.lastActivity = [...this.history].reverse().find((m) => m.role === "user" || m.role === "assistant")?.ts ?? 0;
     this.lastBossAt = [...this.history].reverse().find((m) => m.role === "user")?.ts ?? 0;
@@ -280,7 +284,8 @@ export class Employee extends EventEmitter {
   get activeModel(): string | undefined {
     const key = this.runningFor ?? (this.taskId !== undefined ? `task:${this.taskId}` : undefined);
     const id = taskOf(key);
-    return (id !== undefined ? this.colleagues?.board().tasks.find((x) => x.id === id)?.model : undefined) ?? this.cfg.model;
+    if (id !== undefined) return this.colleagues?.board().tasks.find((x) => x.id === id)?.model ?? this.cfg.model;
+    return key !== "side" && this.chatFallback?.primary === (this.cfg.model ?? "") ? this.chatFallback.model : this.cfg.model;
   }
   get engine(): Engine { return engineOf(this.activeModel); }
   private get running() { return !!this.q || !!this.cx; }
@@ -354,6 +359,29 @@ export class Employee extends EventEmitter {
     this.push(entry);
     this.bossQueue.push(item);
     if (route === "hold" || !this.deliverBoss(route)) this.emitQueue();
+  }
+
+  // Start a separate chat turn and resolve its exact reply. While a task is active, keep its instructions in its own session.
+  directMessage(text: string, signal: AbortSignal): Promise<DirectChatResult> {
+    if (this.disposed || this.directChat || this.side || this.busy || this.sick || this.inMeeting || this.bossQueue.length || this.routeFor("boss") !== "chat") {
+      return Promise.resolve({ reply: "", issue: "busy" });
+    }
+    return new Promise((resolve) => {
+      const finish = (result: DirectChatResult) => {
+        this.off("ask", permission);
+        signal.removeEventListener("abort", timeout);
+        this.directChat = undefined;
+        resolve(result);
+      };
+      const permission = () => finish({ reply: "", issue: "approval" });
+      const timeout = () => finish({ reply: "", issue: "unanswered" });
+      this.directChat = { resolve: finish, switched: false };
+      if (signal.aborted) { timeout(); return; }
+      this.once("ask", permission);
+      signal.addEventListener("abort", timeout, { once: true });
+      try { this.send(text); }
+      catch { timeout(); }
+    });
   }
 
   // Undo: a queued boss message is taken back before it was delivered.
@@ -842,6 +870,8 @@ export class Employee extends EventEmitter {
     if (this.pendingEngineSwitch) {
       // another engine cannot continue this one's conversation: the chat starts afresh with a recap; memory and notebook carry over
       this.pendingEngineSwitch = false;
+      this.chatFallback = undefined;
+      this.store.setMeta(this.cfg.id, "chatFallback", null);
       this.pendingRestart = true;
       if (this.sessionId) {
         this.sessionId = undefined;
@@ -1024,6 +1054,7 @@ export class Employee extends EventEmitter {
       const message = (err as Error)?.message ?? String(err);
       const msg = this.claudeLimitRejected ? `Claude subscription usage limit: ${message}` : message;
       this.claudeLimitRejected = false;
+      if (key === "chat" && this.onDirectChatLimit(msg)) return;
       // a plan limit the SDK throws instead of reporting as a result: switch or park the task like on the result path
       const limitHit = taskOf(key) !== undefined && isUsageLimit(msg);
       if (limitHit && this.onUsageLimit(key, msg)) return;
@@ -1032,14 +1063,14 @@ export class Employee extends EventEmitter {
       const parked = limitHit && this.parked;
       this.parked = false;
       if (!parked) this.push({ role: "system", text: t("server.error", { message: msg }), ts: Date.now() });
-      this.closeTurn(this.turnTexts.join("\n\n"));
+      this.closeTurn(this.turnTexts.join("\n\n"), true);
       this.setStatus(parked ? "idle" : "error");
       setTimeout(() => this.afterTurn(), 0); // what waited for this turn is not stuck behind the error
     } finally {
       if (this.generation === gen) {
         this.q = undefined;
         this.runningFor = undefined;
-        if (this.turnOpen) this.closeTurn(this.turnTexts.join("\n\n"));
+        if (this.turnOpen) this.closeTurn(this.turnTexts.join("\n\n"), true);
         if (this.status === "working" || this.status === "waiting") { this.setStatus("idle"); setTimeout(() => this.afterTurn(), 0); }
       }
     }
@@ -1107,7 +1138,7 @@ export class Employee extends EventEmitter {
         if (this.engine === "claude" && claudeUsageDue()) this.q?.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET?.({ skipBehaviors: true }).then(fromClaudeUsage, () => {});
         // an API error (overloaded, 429, model not found) can end a turn as "success" with is_error: in a task session it is
         // worth a retry when it passes, and blocks the task when it does not
-        const detail = m.subtype === "success" ? (taskOf(key) !== undefined && m.is_error ? m.result || "error" : undefined)
+        const detail = m.subtype === "success" ? ((taskOf(key) !== undefined || this.directChat) && m.is_error ? m.result || "error" : undefined)
           : "errors" in m && Array.isArray(m.errors) ? m.errors.join("; ") || m.subtype : m.subtype;
         const failure = detail && this.claudeLimitRejected ? `Claude subscription usage limit: ${detail}` : detail;
         this.claudeLimitRejected = false;
@@ -1120,7 +1151,9 @@ export class Employee extends EventEmitter {
   }
 
   // Emits the turn's text for whoever waits on it (meetings, colleagues) and releases interrupt().
-  private closeTurn(text: string) {
+  private closeTurn(text: string, failed = false) {
+    const model = this.model ?? this.activeModel;
+    this.directChat?.resolve(failed || !text.trim() ? { reply: "", issue: "unanswered" } : { reply: text, model });
     this.turnTexts = [];
     this.turnOpen = false;
     this.turnIdea = undefined; // edit_idea is for the turn the idea was asked in, not for whatever comes next
@@ -1139,6 +1172,7 @@ export class Employee extends EventEmitter {
       return;
     }
     this.interrupting = false;
+    if (key === "chat" && detail && !wasInterrupted && this.onDirectChatLimit(detail)) return;
     if (!detail && key) this.retries.delete(key);
     if (detail && !wasInterrupted && !sessionLost && this.retryLater(key, detail)) return;
     if (detail && !wasInterrupted && sessionLost && key !== "side" && !this.recovered && (taskOf(key) !== undefined || this.sessionId)) {
@@ -1155,7 +1189,7 @@ export class Employee extends EventEmitter {
     }
     // the chat session learns what the refresh changed, instead of hearing nothing of it
     if (key === "side" && !detail && turn.trim()) this.addPreamble(tt("server.refreshNote", "[Note: in a separate short session you tidied your memory file. What you reported: {summary}]", { summary: clip(turn.replace(/\s+/g, " "), 800) }));
-    this.closeTurn(turn);
+    this.closeTurn(turn, !!detail || wasInterrupted);
     this.unanswered = []; // answered, or failed in plain sight: either way not something to replay later
     if (!detail) this.recovered = false;
     else if (!wasInterrupted) this.push({ role: "system", text: t("server.turnError", { detail }), ts: Date.now() });
@@ -1165,6 +1199,28 @@ export class Employee extends EventEmitter {
     this.emit("result", { cost: this.cost, durationMs, context: this.context });
     this.applyPending();
     if (this.pending.size === 0) this.settle();
+  }
+
+  private onDirectChatLimit(detail: string): boolean {
+    if (!this.directChat || this.directChat.switched || !isUsageLimit(detail)) return false;
+    const primary = this.cfg.model ?? "", current = this.activeModel ?? primary;
+    const fallback = this.cfg.fallbackModel ?? defaultFallback(primary, activeModels());
+    const decision = decideFallback({ primary, current, fallback, quota: getQuota(), now: Date.now(), switches: 0 });
+    if (decision.kind !== "switch" || decision.model === current) return false;
+    const replay = this.unanswered.slice();
+    const recap = this.chatRecap(tt("server.recapWhy.engine", "the engine was changed"));
+    this.directChat.switched = true;
+    this.stopQuery(true);
+    this.sessionId = undefined;
+    this.store.setSession(this.cfg.id, undefined);
+    this.chatFallback = decision.model === primary ? undefined : { primary, model: decision.model };
+    this.store.setMeta(this.cfg.id, "chatFallback", this.chatFallback ?? null);
+    this.turnTexts = [];
+    this.push({ role: "system", text: tt("server.fallback.switched", "The plan of {from} is used up ({detail}). The task goes on with {to}.", { from: current, to: decision.model, detail: clip(detail, 160) }), ts: Date.now() });
+    this.unanswered = this.leadWith(recap, replay);
+    for (const msg of this.unanswered) this.enqueue(msg);
+    this.start("chat");
+    return true;
   }
 
   // A task turn hit the plan's usage limit. Either the task moves to the other model (a new session there, with a recap in
@@ -1404,7 +1460,7 @@ export class Employee extends EventEmitter {
     this.rejectPending(t("server.sessionError"));
     try { this.push({ role: "system", text: t("server.error", { message: err instanceof Error ? err.message : String(err) }), ts: Date.now() }); } catch {}
     this.unanswered = [];
-    this.closeTurn(this.turnTexts.join("\n\n"));
+    this.closeTurn(this.turnTexts.join("\n\n"), true);
     this.setStatus("error");
     setTimeout(() => { try { this.afterTurn(); } catch (e) { console.error(`[error] after the turn of ${this.cfg.id}:`, e); } }, 0);
   }

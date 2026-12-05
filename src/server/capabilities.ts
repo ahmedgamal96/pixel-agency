@@ -5,6 +5,10 @@ import type { EmployeeConfig } from "./employee.js";
 
 export interface Capability { id: string; title: string; description: string; external: boolean; available: boolean; why?: string }
 
+export const HR_CAPABILITY = "org.hr";
+export const hasHrCapability = (cfg: Pick<EmployeeConfig, "capabilities">) => cfg.capabilities?.includes(HR_CAPABILITY) === true;
+export const canStaffOffice = (cfg: Pick<EmployeeConfig, "founder" | "capabilities">) => cfg.founder === true || hasHrCapability(cfg);
+
 export function listCapabilities(ctx: { integrations: Array<{ id: string; name: string; connected: boolean; writes: boolean }>; extra?: Capability[] }): Capability[] {
   return [
     { id: "chrome", title: "يتحكم في Chrome بتاع أحمد", description: "Drives Ahmed's own Chrome (his signed-in sites) through Claude in Chrome. Claude engine only.", external: true, available: true },
@@ -16,6 +20,7 @@ export function listCapabilities(ctx: { integrations: Array<{ id: string; name: 
       available: i.connected,
       ...(i.connected ? {} : { why: `${i.name} is not connected in the Integration Market` }),
     })),
+    { id: HR_CAPABILITY, title: "التوظيف ومراجعة أداء الفريق", description: "Read team performance and draft hiring or role changes for the owner's approval.", external: false, available: true },
     ...(ctx.extra ?? []),
   ];
 }
@@ -29,7 +34,7 @@ export function applyCapabilities(cfg: EmployeeConfig, ids: string[]): EmployeeC
   let chrome = false;
   for (const id of ids) {
     if (id === "chrome") { chrome = true; continue; }
-    if (META_IDS.has(id)) continue; // the office does these itself (approval gate); the list is what gives them
+    if (id === HR_CAPABILITY || META_IDS.has(id)) continue; // Internal tools check these capability IDs directly.
     const m = INTEGRATION.exec(id);
     if (!m) throw new Error(`unknown capability ${id}`);
     integrations.push(m[1]);

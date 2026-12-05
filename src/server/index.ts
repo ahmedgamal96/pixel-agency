@@ -16,7 +16,7 @@ import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { teamStats, validateProposal, type Proposal, type ScheduleSpec, type Change } from "./org.js";
-import { listCapabilities, applyCapabilities, metaCapabilities } from "./capabilities.js";
+import { listCapabilities, applyCapabilities, canStaffOffice, hasHrCapability, HR_CAPABILITY, metaCapabilities } from "./capabilities.js";
 import { officeToolDefs, type RequestIn } from "./office-tools.js";
 import { decide, due as dueActions, start as startAction, finish as finishAction, recover, isMetaAction, unconfirmedDelivery, UNCONFIRMED_DELIVERY, MAX_TRIES, type Action } from "./approvals.js";
 import { officeMetaConfig, metaAccount, metaClient, runPublish, insightsReport, strip as stripToken, type MetaConfig, type PublishPayload, type Published, type PostRef, type InsightsReport } from "./meta.js";
@@ -270,10 +270,18 @@ const orgCtx = (o: OfficeRt, pending: Proposal[]) => ({
   employeeIds: [...o.employees.keys()], headcount: o.employees.size, max: settings.maxEmployees, pending,
   founderId: founderOf(o)?.cfg.id, capabilities: capabilitiesNow(o), knownModel: (m: string) => !!pickModel(m),
 });
-// One or more proposals from the founder. A team is checked as a whole (each hire counts the ones before it) and stored as one group,
-// or not at all.
+function canSubmitHrProposal(o: OfficeRt, author: Employee | undefined, p: Pick<Proposal, "kind" | "target" | "hire" | "change">): boolean {
+  if (!author || !hasHrCapability(author.cfg) || (p.kind !== "hire" && p.kind !== "edit")) return false;
+  const target = p.target ? o.employees.get(p.target) : undefined;
+  if (target && (target === author || target.cfg.founder || target.cfg.manager || hasHrCapability(target.cfg))) return false;
+  const requested = p.hire?.capabilities ?? p.change?.capabilities;
+  return requested?.includes(HR_CAPABILITY) !== true;
+}
+
+// Each hire in a team counts the ones before it. Store the group as a whole after validation.
 function propose(o: OfficeRt, by: Employee, items: unknown[], team = false): { ok: true; ids: number[]; group?: number } | { ok: false; error: string } {
-  if (!by.cfg.founder) return { ok: false, error: t("server.org.founderOnly") };
+  if (!canStaffOffice(by.cfg)) return { ok: false, error: t("server.org.staffingOnly") };
+  const delegated = !by.cfg.founder;
   if (!items.length) return { ok: false, error: "nothing to propose" };
   const doc = loadOrg(o);
   const group = team ? (doc.nextGroup ?? 1) : undefined;
@@ -282,7 +290,8 @@ function propose(o: OfficeRt, by: Employee, items: unknown[], team = false): { o
   for (const [i, p] of items.entries()) {
     const r = validateProposal({ ...(p as object), by: by.cfg.id, ...(group !== undefined ? { group } : {}) }, orgCtx(o, [...pending, ...made]));
     if (!r.ok) return { ok: false, error: items.length > 1 ? `#${i + 1}: ${r.error}` : r.error };
-    made.push({ ...r.value, id: doc.next + i, status: "pending", created: Date.now() });
+    if (delegated && !canSubmitHrProposal(o, by, r.value)) return { ok: false, error: t("server.org.hrRestricted") };
+    made.push({ ...r.value, ...(delegated ? { delegated: true as const } : {}), id: doc.next + i, status: "pending", created: Date.now() });
   }
   saveOrg(o, { next: doc.next + made.length, nextGroup: group !== undefined ? group + 1 : doc.nextGroup, proposals: [...doc.proposals, ...made] });
   broadcast({ type: "board", office: o.def.id, board: boardPayload(o) }); // the UI and the bot see new proposals with the board
@@ -301,6 +310,7 @@ async function approveProposal(o: OfficeRt, id: number): Promise<{ ok: true; p: 
   if (p.kind !== "hire" && (!target || target.cfg.founder)) return { ok: false, status: 409, error: t("server.org.targetGone", { id: p.target ?? "" }) };
   const again = validateProposal(p, orgCtx(o, []));
   if (!again.ok) return { ok: false, status: 409, error: again.error };
+  if (p.delegated && !canSubmitHrProposal(o, o.employees.get(p.by), again.value)) return { ok: false, status: 409, error: t("server.org.hrRestricted") };
   p.status = "approved";
   p.decided = Date.now();
   saveOrg(o, doc);
@@ -310,12 +320,22 @@ async function approveProposal(o: OfficeRt, id: number): Promise<{ ok: true; p: 
   decided(o, p, target?.cfg.name);
   return { ok: true, p };
 }
-// A rejection with a note: the founder gets it as a task, to send a revised proposal (or drop it).
-function noteToFounder(o: OfficeRt, list: Proposal[], note?: string) {
-  const f = founderOf(o);
-  if (!f || !note || !list.length) return;
-  const k = o.board.addTask(f.cfg.id, t("server.org.rejectedTask", { ids: list.map((p) => `#${p.id}`).join(", ") }), t("server.org.rejectedTaskDetail", { note, ids: list.map((p) => `#${p.id}`).join(", ") }), "user", false);
-  launch(o, k);
+function noteToProposers(o: OfficeRt, list: Proposal[], note?: string) {
+  if (!note) return;
+  const recipients = new Map<string, string[]>();
+  for (const p of list) {
+    const author = o.employees.get(p.by);
+    const recipient = author && canStaffOffice(author.cfg) ? author : founderOf(o);
+    if (!recipient) continue;
+    const ids = recipients.get(recipient.cfg.id) ?? [];
+    ids.push(`#${p.id}`);
+    recipients.set(recipient.cfg.id, ids);
+  }
+  for (const [recipient, proposals] of recipients) {
+    const ids = proposals.join(", ");
+    const k = o.board.addTask(recipient, t("server.org.rejectedTask", { ids }), t("server.org.rejectedTaskDetail", { note, ids }), "user", false);
+    launch(o, k);
+  }
 }
 function decided(o: OfficeRt, p: Proposal, targetName?: string) {
   logEvent(o, { kind: "org_decided", emp: p.target, empName: p.hire?.name ?? targetName, by: "user", data: { id: p.id, proposal: p.kind, status: p.status } });
@@ -1343,6 +1363,17 @@ type OReq = Request<{ office?: string; id?: string; skill?: string }>;
 const officeOf = (req: OReq) => offices.get(req.params.office ?? defaultOfficeId());
 const empOf = (req: OReq) => officeOf(req)?.employees.get(req.params.id ?? "");
 
+r.post("/employees/:id/chat", requireApprovalKey, async (req: OReq, res) => {
+  const employee = empOf(req);
+  if (!employee) return res.status(404).json({ error: t("server.notFound") });
+  const message = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+  if (!message || message.length > 4096) return res.status(400).json({ error: "Chat messages must have between 1 and 4096 characters." });
+  const closed = new AbortController();
+  res.once("close", () => closed.abort());
+  const reply = await employee.directMessage(message, AbortSignal.any([closed.signal, AbortSignal.timeout(120_000)]));
+  if (!res.destroyed) res.json(reply);
+});
+
 // Shared board: the notebook and the task list. The boss edits both from the panel; employees through their office tools.
 r.get("/board", (req: OReq, res) => {
   const o = officeOf(req);
@@ -1389,6 +1420,14 @@ r.post("/board/tasks/:id/start", (req: OReq, res) => {
   if (!o || !k || !owner) return res.status(404).json({ error: t("server.notFound") });
   if (owner.inMeeting) return res.status(409).json({ error: t("server.board.inMeeting", { id: k.id, name: owner.cfg.name }) });
   res.json({ ...k, launch: launch(o, k) });
+});
+r.post("/board/tasks/:id/stop", requireApprovalKey, async (req: OReq, res) => {
+  const o = officeOf(req), task = o?.board.tasks.find((k) => k.id === Number(req.params.id));
+  const owner = task && o?.employees.get(task.owner);
+  if (!task || !owner) return res.status(404).json({ error: t("server.notFound") });
+  if (task.status !== "doing" || owner.currentTask !== task.id) return res.status(409).json({ error: "This task is not running." });
+  await owner.interrupt();
+  res.json({ status: task.status });
 });
 // Recurring tasks (schedules.ts): the whole list at once. A bad time spec or an unknown owner refuses the lot.
 r.get("/schedules", (req: OReq, res) => {
@@ -1825,14 +1864,14 @@ r.get("/org/proposals", (req: OReq, res) => {
   const status = String(req.query.status ?? "");
   res.json(loadOrg(o).proposals.filter((x) => !status || x.status === status));
 });
-r.post("/org/proposals/:id/approve", async (req: OReq, res) => {
+r.post("/org/proposals/:id/approve", requireApprovalKey, async (req: OReq, res) => {
   const o = officeOf(req);
   if (!o) return res.status(404).json({ error: t("server.notFound") });
   const r2 = await approveProposal(o, Number(req.params.id));
   if (!r2.ok) return res.status(r2.status).json({ error: r2.error });
   res.json(r2.p);
 });
-r.post("/org/proposals/:id/reject", (req: OReq, res) => {
+r.post("/org/proposals/:id/reject", requireApprovalKey, (req: OReq, res) => {
   const o = officeOf(req);
   if (!o) return res.status(404).json({ error: t("server.notFound") });
   const doc = loadOrg(o);
@@ -1844,11 +1883,11 @@ r.post("/org/proposals/:id/reject", (req: OReq, res) => {
   p.result = clean(req.body?.note, 2000) || undefined;
   saveOrg(o, doc);
   decided(o, p, p.target ? o.employees.get(p.target)?.cfg.name : undefined);
-  noteToFounder(o, [p], p.result);
+  noteToProposers(o, [p], p.result);
   res.json(p);
 });
 // A team: its pending proposals in id order, each checked again; one refused (the cap, a capability gone) stops only itself.
-r.post("/org/groups/:group/approve", async (req: OReq, res) => {
+r.post("/org/groups/:group/approve", requireApprovalKey, async (req: OReq, res) => {
   const o = officeOf(req);
   if (!o) return res.status(404).json({ error: t("server.notFound") });
   const g = Number((req.params as Record<string, string>).group);
@@ -1858,7 +1897,7 @@ r.post("/org/groups/:group/approve", async (req: OReq, res) => {
   for (const id of ids) { const r2 = await approveProposal(o, id); if (r2.ok) applied.push(id); else refused.push({ id, error: r2.error }); }
   res.json({ applied, refused });
 });
-r.post("/org/groups/:group/reject", (req: OReq, res) => {
+r.post("/org/groups/:group/reject", requireApprovalKey, (req: OReq, res) => {
   const o = officeOf(req);
   if (!o) return res.status(404).json({ error: t("server.notFound") });
   const g = Number((req.params as Record<string, string>).group), doc = loadOrg(o), note = clean(req.body?.note, 2000) || undefined;
@@ -1867,7 +1906,7 @@ r.post("/org/groups/:group/reject", (req: OReq, res) => {
   for (const p of list) { p.status = "rejected"; p.decided = Date.now(); p.result = note; }
   saveOrg(o, doc);
   for (const p of list) decided(o, p);
-  noteToFounder(o, list, note);
+  noteToProposers(o, list, note);
   res.json({ rejected: list.map((p) => p.id) });
 });
 // The local API otherwise trusts local programs. Approval data and decisions need the selected office's own credential.
@@ -1883,7 +1922,7 @@ function approvalKey(officeId: string): string | undefined {
     } finally { fs.closeSync(fd); }
   } catch { return; }
 }
-r.use("/actions", (req: OReq, res, next) => {
+function requireApprovalKey(req: OReq, res: express.Response, next: express.NextFunction) {
   const o = officeOf(req);
   if (!o) { res.status(404).json({ error: t("server.notFound") }); return; }
   const key = approvalKey(o.def.id);
@@ -1892,7 +1931,8 @@ r.use("/actions", (req: OReq, res, next) => {
     res.status(403).json({ error: "This office's approval credential is required." }); return;
   }
   next();
-});
+}
+r.use("/actions", requireApprovalKey);
 r.get("/actions", (req: OReq, res) => {
   const o = officeOf(req);
   if (!o) return res.status(404).json({ error: t("server.notFound") });
