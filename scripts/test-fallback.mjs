@@ -113,6 +113,51 @@ async function runTask(env, until, settleMs) {
   assert.match(r.task.notes.at(-1).text, /\d{2}:\d{2}/);
   assert.equal(r.codex + r.gemini, 3, "the first try and two switches, never a third switch");
 }
+// a plan limit that arrives as a thrown error (the Claude SDK's stream throws) instead of an error result: still switch or park.
+// The Claude engine cannot be faked, so the turn's stream is replaced by one that throws, on an employee that holds a task.
+async function thrownLimit(fallbackModel) {
+  for (const n of ["codex", "gemini"]) { fs.rmSync(path.join(home, n + ".count"), { force: true }); delete process.env[n.toUpperCase() + "_FAILS"]; }
+  const dir = fs.mkdtempSync(path.join(home, "office-"));
+  const store = new Store(dir), board = new Board(dir);
+  const e = new Employee({ id: "e1", officeId: "o1", name: "Test", role: "dev", color: "#fff", look: {}, systemPrompt: "-", cwd: dir, model: "gpt-5", ...(fallbackModel ? { fallbackModel } : {}) }, store);
+  e.setColleagues({ list: () => [e], board: () => board, launch: () => "started", discoveryBlock: () => undefined, autoMoveBlock: () => undefined, countDiscovery() {}, capBlock: () => undefined, mcpUrl: () => "http://127.0.0.1:1/mcp" });
+  const k = board.addTask("e1", "t", "d", "user");
+  e.startTask(k.id);
+  for (let i = 0; i < 50 && !e.history.some((m) => m.role === "assistant" && m.text === "ok"); i++) await sleep(100);
+  await sleep(200);
+  const key = `task:${k.id}`;
+  e.runningFor = key;
+  e.q = { close() {}, async *[Symbol.asyncIterator]() { throw new Error("Claude usage limit reached. Your limit will reset at 5pm"); } };
+  e.setStatus("working");
+  await e.consume(e.generation, key);
+  for (let i = 0; i < 30 && !(board.tasks[0].status === "blocked" || calls("gemini") > 0); i++) await sleep(100);
+  await sleep(300);
+  const out = { task: board.tasks[0], gemini: calls("gemini"), history: e.history };
+  await e.dispose();
+  return out;
+}
+{
+  const r = await thrownLimit("gemini-2.5-flash");
+  assert.equal(r.task.switches, 1, "thrown limit: switched");
+  assert.equal(r.task.model, "gemini-2.5-flash");
+  assert.equal(r.gemini, 1);
+}
+{
+  const r = await thrownLimit(undefined);
+  assert.equal(r.task.status, "blocked", "thrown limit, no fallback: parked");
+  assert.equal(typeof r.task.limitWaitUntil, "number");
+}
+// Codex that dies with the limit only on stderr (no JSON event): the runner passes the stderr line on as the turn's error
+{
+  const real = fs.readFileSync(path.join(bin, "codex"), "utf8");
+  fs.writeFileSync(path.join(bin, "codex"), `#!/usr/bin/env node
+if (process.argv[2] === "debug") process.exit(0);
+process.stdin.resume(); process.stdin.on("end", () => { process.stderr.write(${JSON.stringify(LIMIT)} + "\\n"); process.exit(1); });
+`, { mode: 0o755 });
+  const r = await runTask({}, (_, e) => e.history.some((m) => m.role === "assistant" && m.text === "ok"), 200);
+  assert.equal(r.task.switches, 1, "stderr-only limit: switched");
+  fs.writeFileSync(path.join(bin, "codex"), real, { mode: 0o755 });
+}
 // a park time does not outlive the park: any status change clears it (a stale one would restart a task the boss stopped)
 {
   const b = new Board(fs.mkdtempSync(path.join(home, "board-")));

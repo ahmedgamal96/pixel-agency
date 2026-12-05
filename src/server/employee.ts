@@ -1015,11 +1015,17 @@ export class Employee extends EventEmitter {
     } catch (err) {
       if (this.generation !== gen) return;
       this.flushStream();
-      if (this.retryLater(key, (err as Error)?.message ?? String(err))) return;
+      const msg = (err as Error)?.message ?? String(err);
+      // a plan limit the SDK throws instead of reporting as a result: switch or park the task like on the result path
+      const limitHit = taskOf(key) !== undefined && isUsageLimit(msg);
+      if (limitHit && this.onUsageLimit(key, msg)) return;
+      if (!limitHit && this.retryLater(key, msg)) return;
       this.rejectPending(t("server.sessionError"));
-      this.push({ role: "system", text: t("server.error", { message: (err as Error).message }), ts: Date.now() });
+      const parked = limitHit && this.parked;
+      this.parked = false;
+      if (!parked) this.push({ role: "system", text: t("server.error", { message: msg }), ts: Date.now() });
       this.closeTurn(this.turnTexts.join("\n\n"));
-      this.setStatus("error");
+      this.setStatus(parked ? "idle" : "error");
       setTimeout(() => this.afterTurn(), 0); // what waited for this turn is not stuck behind the error
     } finally {
       if (this.generation === gen) {
