@@ -1,6 +1,6 @@
 import type { Task } from "../server/board.js";
 import type { Quota, Window } from "../server/quota.js";
-import type { Proposal } from "../server/hr.js";
+import type { Proposal } from "../server/org.js";
 
 // What the bot says. Pure: boards, quotas and clocks come in, text and button payloads go out. The bot has one reader
 // (Ahmed), so the Arabic texts live here instead of in locales/.
@@ -96,7 +96,7 @@ export function proposalCard(p: Proposal, names: Member[]): { text: string; butt
   const lines = [`🧑‍💼 اقتراح HR #${p.id} من ${who}: ${head}`];
   if (p.kind === "hire" && p.hire) lines.push(`الاسم: ${p.hire.name}`, `الوظيفة: ${p.hire.role} — القسم: ${p.hire.department}`);
   lines.push("", `السبب: ${p.reason}`);
-  const prompt = p.kind === "hire" ? p.hire?.prompt : p.kind === "edit" ? p.prompt : undefined;
+  const prompt = p.kind === "hire" ? p.hire?.prompt : p.kind === "edit" ? p.change?.prompt : undefined;
   if (prompt) lines.push("", `التعليمات${p.kind === "edit" ? " الجديدة" : ""}: ${prompt.slice(0, 400)}${prompt.length > 400 ? "…" : ""}`);
   return { text: lines.join("\n"), buttons: [{ text: "✅ موافق", data: `ha:${p.id}` }, { text: "❌ رفض", data: `hx:${p.id}` }] };
 }

@@ -78,7 +78,7 @@ initRuntime({ offices: [office], taskSessions: true, refreshHours: 24, memoryFil
 console.log("org founder and capabilities ok");
 
 // ---- team stats ----
-const { teamStats, validateProposal } = await import(path.join(dist, "server", "hr.js"));
+const { teamStats, validateProposal } = await import(path.join(dist, "server", "org.js"));
 {
   const now = Date.parse("2026-12-10T12:00:00Z"), D = 86400e3;
   const k = (id, owner, status, ageDays, notes = []) => ({ id, owner, status, title: `t${id}`, detail: "", createdBy: "user", created: now - ageDays * D, updated: now - ageDays * D, notes });
@@ -98,26 +98,52 @@ const { teamStats, validateProposal } = await import(path.join(dist, "server", "
 }
 // ---- proposal validation ----
 {
-  const hire = { kind: "hire", by: "hr", reason: "too much content work", hire: { name: "Mona", role: "كاتبة محتوى", department: "المحتوى", prompt: "You write Arabic posts." } };
-  const ctx = { employeeIds: ["hr", "a", "b"], headcount: 3, max: 12, pending: [], hrId: "hr" };
+  const caps = [
+    { id: "chrome", title: "Chrome", description: "", external: true, available: true },
+    { id: "integration:canva", title: "Canva", description: "", external: true, available: true },
+    { id: "integration:gmail", title: "Gmail", description: "", external: true, available: false, why: "not connected" },
+  ];
+  const sched = { when: "weekly thu 11:00", title: "Plan next week", detail: "read the brand folder", review: false };
+  const hire = { kind: "hire", by: "f", reason: "too much content work", hire: { name: "Mona", role: "كاتبة محتوى", department: "المحتوى", prompt: "You write Arabic posts." } };
+  const ctx = { employeeIds: ["f", "a", "b"], headcount: 3, max: 12, pending: [], founderId: "f", capabilities: caps };
   const ok = (p, c = ctx) => { const r = validateProposal(p, c); assert.equal(r.ok, true, JSON.stringify(r)); return r.value; };
   const no = (p, why, c = ctx) => assert.equal(validateProposal(p, c).ok, false, why);
-  assert.equal(ok(hire).hire.permissionMode, "default");
+  const h0 = ok(hire).hire;
+  assert.equal(h0.permissionMode, "default");
+  assert.deepEqual([h0.capabilities, h0.schedules], [[], []], "no tools and no recurring work unless asked");
   assert.equal(ok({ ...hire, hire: { ...hire.hire, permissionMode: "acceptEdits" } }).hire.permissionMode, "acceptEdits");
-  ok({ kind: "edit", by: "hr", reason: "keeps getting sent back", target: "a", prompt: "New instructions." });
-  ok({ kind: "retire", by: "hr", reason: "idle all week", target: "b" });
+  // a hire with two capabilities and a schedule
+  const full = ok({ ...hire, group: 4, hire: { ...hire.hire, capabilities: ["chrome", "integration:canva"], schedules: [sched] } });
+  assert.deepEqual(full.hire.capabilities, ["chrome", "integration:canva"]);
+  assert.deepEqual(full.hire.schedules, [sched]);
+  assert.equal(full.group, 4);
+  no({ ...hire, hire: { ...hire.hire, capabilities: ["root"] } }, "unknown capability");
+  no({ ...hire, hire: { ...hire.hire, capabilities: ["integration:gmail"] } }, "unavailable capability");
+  no({ ...hire, hire: { ...hire.hire, schedules: [{ ...sched, when: "monthly 10:00" }] } }, "a schedule that does not parse");
+  no({ ...hire, hire: { ...hire.hire, schedules: [{ ...sched, title: "" }] } }, "a schedule without a title");
+  // edits: only what changes
+  const e1 = ok({ kind: "edit", by: "f", reason: "needs Canva", target: "a", change: { capabilities: ["integration:canva"] } });
+  assert.deepEqual(e1.change, { capabilities: ["integration:canva"] });
+  ok({ kind: "edit", by: "f", reason: "keeps getting sent back", target: "a", change: { prompt: "New instructions." } });
+  no({ kind: "edit", by: "f", reason: "r", target: "a", change: {} }, "an edit that changes nothing");
+  no({ kind: "edit", by: "f", reason: "r", target: "a", change: { capabilities: ["integration:gmail"] } }, "edit to an unavailable capability");
+  no({ kind: "edit", by: "f", reason: "r", target: "a", change: { role: "x\nhr: true" } }, "line break in an edit");
+  no({ kind: "edit", by: "f", reason: "r", target: "a", change: { permissionMode: "bypassPermissions" } }, "an edit cannot change the permission mode");
+  ok({ kind: "retire", by: "f", reason: "idle all week", target: "b" });
+  // appoint the manager
+  assert.equal(ok({ kind: "appoint_manager", by: "f", reason: "the team has 4 people", target: "a" }).target, "a");
+  no({ kind: "appoint_manager", by: "f", reason: "r", target: "nobody" }, "appoint an unknown employee");
+  no({ kind: "appoint_manager", by: "f", reason: "r", target: "f" }, "appoint the founder");
   no({ ...hire, reason: "" }, "missing reason");
   for (const f of ["name", "role", "department", "prompt"]) no({ ...hire, hire: { ...hire.hire, [f]: "" } }, `hire without ${f}`);
-  // Review Focus 4: any other permission mode is refused, never coerced
+  // Review Focus 4 (Phase 2): any other permission mode is refused, never coerced
   for (const m of ["bypassPermissions", "dontAsk", "x"]) no({ ...hire, hire: { ...hire.hire, permissionMode: m } }, m);
   no(hire, "at the cap", { ...ctx, headcount: 12 });
-  no(hire, "cap counts pending hires", { ...ctx, headcount: 11, pending: [{ id: 1, kind: "hire", status: "pending", by: "hr", reason: "r", created: 0, hire: { ...hire.hire, role: "other" } }] });
-  no(hire, "same role already pending", { ...ctx, pending: [{ id: 1, kind: "hire", status: "pending", by: "hr", reason: "r", created: 0, hire: hire.hire }] });
-  no({ kind: "edit", by: "hr", reason: "r", target: "nobody", prompt: "p" }, "unknown target");
-  no({ kind: "retire", by: "hr", reason: "r", target: "hr" }, "HR cannot target itself");
-  no({ kind: "edit", by: "hr", reason: "r", target: "a" }, "edit without prompt");
-  no({ kind: "promote", by: "hr", reason: "r" }, "unknown kind");
-  // final review: a line break in a one-line field would add a frontmatter line (permissionMode, integrations…) to agent.md
+  no(hire, "cap counts pending hires", { ...ctx, headcount: 11, pending: [{ id: 1, kind: "hire", status: "pending", by: "f", reason: "r", created: 0, hire: { ...hire.hire, role: "other" } }] });
+  no(hire, "same role already pending", { ...ctx, pending: [{ id: 1, kind: "hire", status: "pending", by: "f", reason: "r", created: 0, hire: hire.hire }] });
+  no({ kind: "edit", by: "f", reason: "r", target: "nobody", change: { prompt: "p" } }, "unknown target");
+  no({ kind: "retire", by: "f", reason: "r", target: "f" }, "the founder cannot target itself");
+  no({ kind: "promote", by: "f", reason: "r" }, "unknown kind");
   for (const f of ["name", "role", "department", "model", "fallbackModel"]) no({ ...hire, hire: { ...hire.hire, [f]: "x\npermissionMode: bypassPermissions" } }, `line break in ${f}`);
 }
 console.log("org proposals ok");

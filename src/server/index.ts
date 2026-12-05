@@ -15,7 +15,8 @@ import { initRuntime, t } from "./runtime.js";
 import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { teamStats, validateProposal, type Proposal } from "./hr.js";
+import { teamStats, validateProposal, type Proposal } from "./org.js";
+import { listCapabilities, applyCapabilities } from "./capabilities.js";
 import { officeToolDefs } from "./office-tools.js";
 import { initSkills, skillCatalog, viewOfSkill, skillById, previewSkill, installSkill, uninstallSkill, installedIds } from "./skills.js";
 import { CATEGORIES, initIntegrations, listIntegrations, saveIntegration, checkIntegration, removeIntegration, entryOf, startOAuth, finishOAuth, addCustom, gateway, setOwnClient } from "./integrations.js";
@@ -237,12 +238,16 @@ const loadHr = (o: OfficeRt): HrDoc => readJsonSafe<HrDoc>(hrFile(o), () => ({ n
 const saveHr = (o: OfficeRt, doc: HrDoc) => writeJsonAtomicSync(hrFile(o), doc);
 // The park note is in the office's language: it is told by the text before its first placeholder.
 const isParkNote = (text: string) => { const head = t("server.fallback.waiting", { time: "\u0000" }).split("\u0000")[0].trim(); return !!head && text.includes(head); };
+// The capability catalogue as it stands now: Chrome, and every Integration Market entry (available = connected and working).
+const capabilitiesNow = () => listCapabilities({
+  integrations: listIntegrations().map((i) => ({ id: i.id, name: i.name, connected: i.added && i.ok !== false, writes: !i.readOnly && (i.tools ? i.tools.write > 0 : true) })),
+});
 function propose(o: OfficeRt, by: Employee, p: unknown): { ok: true; id: number } | { ok: false; error: string } {
   if (!by.cfg.founder) return { ok: false, error: t("server.hr.hrOnly") };
   const doc = loadHr(o);
   const r = validateProposal({ ...(p as object), by: by.cfg.id }, {
     employeeIds: [...o.employees.keys()], headcount: o.employees.size, max: settings.maxEmployees,
-    pending: doc.proposals.filter((x) => x.status === "pending"), hrId: by.cfg.id,
+    pending: doc.proposals.filter((x) => x.status === "pending"), founderId: by.cfg.id, capabilities: capabilitiesNow(),
   });
   if (!r.ok) return r;
   const prop: Proposal = { ...r.value, id: doc.next, status: "pending", created: Date.now() };
@@ -1387,7 +1392,7 @@ for (const verdict of ["approve", "reject"] as const) r.post(`/hr/proposals/:id/
     if (p.kind === "hire" && p.hire) {
       const h = p.hire; // HireSpec fields only: no integrations, no Chrome, never manager or HR
       p.result = hireEmployee(o, { name: h.name, role: h.role, prompt: h.prompt, department: h.department, model: pickModel(h.model), fallbackModel: pickModel(h.fallbackModel), permissionMode: h.permissionMode }, "user").cfg.id;
-    } else if (p.kind === "edit" && target) { await editEmployee(o, target, { prompt: p.prompt }, "user"); p.result = target.cfg.id; }
+    } else if (p.kind === "edit" && target) { await editEmployee(o, target, { prompt: p.change?.prompt }, "user"); p.result = target.cfg.id; }
     else if (p.kind === "retire" && target) p.result = (await fireEmployee(o, target, "user")).archived ?? target.cfg.id;
     saveHr(o, { ...loadHr(o), proposals: loadHr(o).proposals.map((x) => (x.id === p.id ? p : x)) });
   }

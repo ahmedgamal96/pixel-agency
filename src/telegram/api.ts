@@ -1,7 +1,7 @@
 import type { Task } from "../server/board.js";
 import type { Quota } from "../server/quota.js";
 import type { Button, Member } from "./format.js";
-import type { Proposal } from "../server/hr.js";
+import type { Proposal } from "../server/org.js";
 
 // Thin clients: the office's local REST API and the Telegram Bot HTTP API, both through the built-in fetch.
 

@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import type { Task } from "../server/board.js";
 import type { Quota } from "../server/quota.js";
 import { officeClient, telegramClient, type OfficeClient, type TelegramClient } from "./api.js";
-import type { Proposal } from "../server/hr.js";
+import type { Proposal } from "../server/org.js";
 import { type Button, type Member, ALREADY_CLOSED, APPROVED, REJECTED, eveningReport, morningReport, parseCallback, problemCard, proposalCard, reviewCard } from "./format.js";
 
 // The Telegram bot: Ahmed follows the office and approves work from his phone. A separate process that talks to the office

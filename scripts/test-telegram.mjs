@@ -139,7 +139,7 @@ const named = (list, name) => list.filter((c) => c[0] === name);
   const team = [...employees, { id: "nour", name: "Nour" }];
   const prop = (id, kind, extra) => ({ id, kind, by: "nour", reason: `reason ${id}`, status: "pending", created: now, ...extra });
   const hire = prop(3, "hire", { hire: { name: "Mona", role: "كاتبة", department: "المحتوى", prompt: "x".repeat(600), permissionMode: "default" } });
-  const edit = prop(4, "edit", { target: "omar", prompt: "New instructions." });
+  const edit = prop(4, "edit", { target: "omar", change: { prompt: "New instructions." } });
   const retire = prop(5, "retire", { target: "sara" });
   for (const p of [hire, edit, retire]) {
     const c = proposalCard(p, team);

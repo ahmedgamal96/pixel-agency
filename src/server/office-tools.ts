@@ -6,7 +6,7 @@ import { slug } from "./agents.js";
 import fs from "node:fs";
 import { writeFileAtomicSync } from "./fsutil.js";
 import { t } from "./runtime.js";
-import type { Proposal, teamStats } from "./hr.js";
+import type { Proposal, teamStats } from "./org.js";
 
 export interface Colleagues {
   list(): Employee[];
@@ -86,7 +86,7 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
         if (!self.cfg.founder) return notHr();
         const key = slug(employee);
         const target = colleagues.list().find((e) => e.cfg.id === key || slug(e.cfg.name) === key);
-        return proposed(colleagues.propose(self, { kind, reason, target: target?.cfg.id ?? employee, prompt }));
+        return proposed(colleagues.propose(self, { kind, reason, target: target?.cfg.id ?? employee, ...(prompt ? { change: { prompt } } : {}) }));
       }),
       tool("list_proposals", t("server.hr.listDesc"), { status: z.enum(["pending", "approved", "rejected"]).optional() }, async ({ status }) => {
         if (!self.cfg.founder) return notHr();
