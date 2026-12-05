@@ -27,7 +27,7 @@
     "start": "node bin/pixel-office.js",
     "dev": "tsx src/server/index.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node scripts/test-retry.mjs && node scripts/test-archive.mjs && node scripts/test-digest.mjs && node scripts/test-progress.mjs && node scripts/test-layout.mjs && node scripts/test-market.mjs && node scripts/test-integrations.mjs && node scripts/test-skills.mjs && node scripts/test-fallback.mjs && node scripts/test-schedules.mjs && node scripts/test-telegram.mjs && node scripts/test-hr.mjs",
+    "test": "npm run build && node scripts/test-retry.mjs && node scripts/test-archive.mjs && node scripts/test-digest.mjs && node scripts/test-progress.mjs && node scripts/test-layout.mjs && node scripts/test-market.mjs && node scripts/test-integrations.mjs && node scripts/test-skills.mjs && node scripts/test-fallback.mjs && node scripts/test-schedules.mjs && node scripts/test-telegram.mjs && node scripts/test-hr.mjs && node scripts/test-content.mjs",
     "bot": "node dist/telegram/bot.js"
   },
   "dependencies": {
