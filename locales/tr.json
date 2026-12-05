@@ -368,20 +368,34 @@
       "liveNo": "son committen önce, yani henüz onu çalıştırmıyor",
       "rule": "Durum sorulduğunda bu özete ve panoya güven, oturum başındaki bilgiye değil. Doğrulayamıyorsan tahmin etme, doğrulayamadığını söyle."
     },
-    "hr": {
-      "hrOnly": "Bu aracı yalnızca ofisin İK çalışanı kullanabilir.",
-      "statsDesc": "Yalnızca İK. Son günlerde panodan ekibin sayıları: kişi başına biten, incelemede, engellenen, açık işler, dolmuş bir plan yüzünden bekletilen işler ve en son ne zaman aktif olduğu; ayrıca ekipte kimsenin sahiplenmediği açık işler.",
-      "daysDesc": "Kaç gün geriye (varsayılan 7).",
-      "hireDesc": "Yalnızca İK. Yeni bir çalışan işe almayı öner. Kararı Ahmed verir; o onaylayana kadar hiçbir şey değişmez.",
-      "changeDesc": "Yalnızca İK. Bir çalışan için değişiklik öner: edit (prompt içinde yeni talimatlar) veya retire. Kararı Ahmed verir; o onaylayana kadar hiçbir şey değişmez.",
-      "listDesc": "Yalnızca İK. Önerilerin ve verilen kararlar.",
-      "promptDesc": "Çalışanın tüm talimatları (sistem istemi).",
-      "reasonDesc": "Neden, arkasındaki sayılarla. Ahmed karar vermek için bunu okur.",
-      "proposed": "#{id} numaralı öneri Ahmed'in kararını bekliyor.",
-      "none": "Henüz öneri yok.",
-      "alreadyDecided": "#{id} numaralı öneri zaten karara bağlandı.",
-      "cap": "Ekip {max} çalışan sınırında.",
-      "targetGone": "{id} artık ekipte değil."
+    "org": {
+      "founderOnly": "Only the office's founder can use this tool.",
+      "goalDesc": "Founder only. The company goal Ahmed set (company/goal.md): what the team is for.",
+      "noGoal": "Ahmed has not set a goal yet (he sets it with /goal on Telegram).",
+      "listCapsDesc": "Founder only. Every tool an employee can be given, with its id, what it does, whether it acts outside the office, and whether it is available now. Only available ones can be proposed.",
+      "statsDesc": "Founder only. The team's numbers from the board over the last days: per person done, in review, blocked, open, tasks parked on a used-up plan, and when they were last active; plus open tasks nobody on the team owns.",
+      "daysDesc": "How many days back (default 7).",
+      "teamDesc": "Founder only. Propose a whole team at once (one hire per item, sent to Ahmed as one team he can approve together). Nothing changes until he approves.",
+      "hireDesc": "Founder only. Propose hiring one employee. Ahmed decides; nothing changes until he approves.",
+      "changeDesc": "Founder only. Propose changing an employee: only the fields in change (instructions, role, department, model, capabilities, recurring work). Ahmed decides.",
+      "retireDesc": "Founder only. Propose retiring an employee. Their open tasks are blocked for someone else and their recurring work is switched off. Ahmed decides.",
+      "managerDesc": "Founder only. Propose making an employee the project manager (the previous one is relieved). Ahmed decides.",
+      "listDesc": "Founder only. Your proposals and what was decided.",
+      "promptDesc": "The employee's full instructions (system prompt): what they own, how they work, which tools and when, what needs Ahmed's approval, how they hand work to colleagues.",
+      "reasonDesc": "Why, with the numbers or the goal behind it. Ahmed reads this to decide.",
+      "capsDesc": "Capability ids from list_capabilities (only available ones).",
+      "whenDesc": "daily HH:MM, weekdays HH:MM (Sun–Thu) or weekly <sun|mon|tue|wed|thu|fri|sat> HH:MM",
+      "reviewDesc": "true when the result needs Ahmed's approval (anything that leaves the office).",
+      "proposed": "Proposal #{id} is waiting for Ahmed's decision.",
+      "proposedTeam": "Team {group} ({ids}) is waiting for Ahmed's decision.",
+      "none": "No proposals yet.",
+      "alreadyDecided": "Proposal #{id} was already decided.",
+      "groupDecided": "Team {group} has nothing waiting for a decision.",
+      "cap": "The team is at its cap of {max} employees.",
+      "targetGone": "{id} is not on the team any more.",
+      "goalEmpty": "The goal is empty.",
+      "goalTask": "The goal changed: review the team",
+      "goalTaskDetail": "Ahmed set the company goal:\n\n{goal}\n\nRead it with read_goal and list_capabilities, compare it with the team you have, and send the changes as proposals (propose_team for new people)."
     }
   },
   "rooms": {
@@ -4045,14 +4059,15 @@
         "fired": "{empName} ofisten ayrıldı",
         "server_start": "Ofis açıldı (sunucu başladı)",
         "run_end": "{empName}, #{task} “{taskTitle}” üzerinde bir çalışmayı bitirdi: {status} · {dur} · {cost}",
-        "hr_decided": "#{id} numaralı İK önerisi ({proposal}), {empName}: {status}"
+        "org_decided": "#{id} numaralı öneri ({proposal}), {empName}: {status}"
       },
-      "hr": {
+      "org": {
         "approved": "onaylandı",
         "rejected": "reddedildi",
         "hire": "işe alım",
-        "edit": "düzenleme",
-        "retire": "ayrılış"
+        "edit": "değişiklik",
+        "retire": "ayrılış",
+        "appoint_manager": "yönetici"
       }
     },
     "away": {

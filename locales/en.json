@@ -368,20 +368,34 @@
       "liveNo": "before the last commit, so it does not run it yet",
       "rule": "When asked about the state, trust this summary and the board, not what you knew at the start of the session. If you cannot verify something, do not guess: say you could not verify it."
     },
-    "hr": {
-      "hrOnly": "Only the office's HR employee can use this tool.",
-      "statsDesc": "HR only. The team's numbers from the board over the last days: per person done, in review, blocked, open, tasks parked on a used-up plan, and when they were last active; plus open tasks nobody on the team owns.",
+    "org": {
+      "founderOnly": "Only the office's founder can use this tool.",
+      "goalDesc": "Founder only. The company goal Ahmed set (company/goal.md): what the team is for.",
+      "noGoal": "Ahmed has not set a goal yet (he sets it with /goal on Telegram).",
+      "listCapsDesc": "Founder only. Every tool an employee can be given, with its id, what it does, whether it acts outside the office, and whether it is available now. Only available ones can be proposed.",
+      "statsDesc": "Founder only. The team's numbers from the board over the last days: per person done, in review, blocked, open, tasks parked on a used-up plan, and when they were last active; plus open tasks nobody on the team owns.",
       "daysDesc": "How many days back (default 7).",
-      "hireDesc": "HR only. Propose hiring a new employee. Ahmed decides; nothing changes until he approves.",
-      "changeDesc": "HR only. Propose a change to an employee: edit (new instructions in prompt) or retire. Ahmed decides; nothing changes until he approves.",
-      "listDesc": "HR only. Your proposals and what was decided.",
-      "promptDesc": "The employee's full instructions (system prompt).",
-      "reasonDesc": "Why, with the numbers behind it. Ahmed reads this to decide.",
+      "teamDesc": "Founder only. Propose a whole team at once (one hire per item, sent to Ahmed as one team he can approve together). Nothing changes until he approves.",
+      "hireDesc": "Founder only. Propose hiring one employee. Ahmed decides; nothing changes until he approves.",
+      "changeDesc": "Founder only. Propose changing an employee: only the fields in change (instructions, role, department, model, capabilities, recurring work). Ahmed decides.",
+      "retireDesc": "Founder only. Propose retiring an employee. Their open tasks are blocked for someone else and their recurring work is switched off. Ahmed decides.",
+      "managerDesc": "Founder only. Propose making an employee the project manager (the previous one is relieved). Ahmed decides.",
+      "listDesc": "Founder only. Your proposals and what was decided.",
+      "promptDesc": "The employee's full instructions (system prompt): what they own, how they work, which tools and when, what needs Ahmed's approval, how they hand work to colleagues.",
+      "reasonDesc": "Why, with the numbers or the goal behind it. Ahmed reads this to decide.",
+      "capsDesc": "Capability ids from list_capabilities (only available ones).",
+      "whenDesc": "daily HH:MM, weekdays HH:MM (Sun–Thu) or weekly <sun|mon|tue|wed|thu|fri|sat> HH:MM",
+      "reviewDesc": "true when the result needs Ahmed's approval (anything that leaves the office).",
       "proposed": "Proposal #{id} is waiting for Ahmed's decision.",
+      "proposedTeam": "Team {group} ({ids}) is waiting for Ahmed's decision.",
       "none": "No proposals yet.",
       "alreadyDecided": "Proposal #{id} was already decided.",
+      "groupDecided": "Team {group} has nothing waiting for a decision.",
       "cap": "The team is at its cap of {max} employees.",
-      "targetGone": "{id} is not on the team any more."
+      "targetGone": "{id} is not on the team any more.",
+      "goalEmpty": "The goal is empty.",
+      "goalTask": "The goal changed: review the team",
+      "goalTaskDetail": "Ahmed set the company goal:\n\n{goal}\n\nRead it with read_goal and list_capabilities, compare it with the team you have, and send the changes as proposals (propose_team for new people)."
     }
   },
   "rooms": {
@@ -4100,14 +4114,15 @@
         "fired": "{empName} left the office",
         "server_start": "Office opened (server started)",
         "run_end": "{empName} finished a run on #{task} “{taskTitle}”: {status} · {dur} · {cost}",
-        "hr_decided": "HR proposal #{id} ({proposal}) for {empName}: {status}"
+        "org_decided": "Proposal #{id} ({proposal}) for {empName}: {status}"
       },
-      "hr": {
+      "org": {
         "approved": "approved",
         "rejected": "rejected",
         "hire": "hire",
-        "edit": "edit",
-        "retire": "retire"
+        "edit": "change",
+        "retire": "retire",
+        "appoint_manager": "manager"
       }
     },
     "away": {

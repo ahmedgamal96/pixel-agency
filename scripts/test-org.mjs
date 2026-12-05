@@ -213,10 +213,10 @@ process.stdin.resume(); process.stdin.on("end", () => {
     const hire = { name: "Mona", role: "Writer", department: "Content", prompt: "You write posts.", reason: "too much writing" };
     const refused = await call(aUrl, "propose_hire", hire);
     assert.equal(refused.isError, true, "only HR proposes");
-    assert.match(refused.text, /HR/);
+    assert.match(refused.text, /founder/);
     const made = await call(hrUrl, "propose_hire", { ...hire, fallback_model: "no-such-model" });
     assert.equal(made.isError, false, made.text);
-    let pending = await (await fetch(O + "/hr/proposals?status=pending")).json();
+    let pending = await (await fetch(O + "/org/proposals?status=pending")).json();
     assert.equal(pending.length, 1);
     assert.equal(pending[0].kind, "hire");
     assert.equal(pending[0].by, "hr");
@@ -227,7 +227,7 @@ process.stdin.resume(); process.stdin.on("end", () => {
 
     // approve: the hire goes through the office's own hire code
     const first = pending[0].id;
-    const ok1 = await post(`/hr/proposals/${first}/approve`);
+    const ok1 = await post(`/org/proposals/${first}/approve`);
     assert.equal(ok1.status, 200, await ok1.clone().text());
     const decided = await ok1.json();
     assert.equal(decided.status, "approved");
@@ -242,41 +242,45 @@ process.stdin.resume(); process.stdin.on("end", () => {
     const events = await (await fetch(O + "/activity?limit=50")).json();
     const evs = Array.isArray(events) ? events : events.events;
     assert.ok(evs.some((e) => e.kind === "hired" && e.emp === mona.id), "a hired event");
-    assert.ok(evs.some((e) => e.kind === "hr_decided"), "an hr_decided event");
+    assert.ok(evs.some((e) => e.kind === "org_decided"), "an hr_decided event");
     // Review Focus 3: a second approve does nothing
-    const again = await post(`/hr/proposals/${first}/approve`);
+    const again = await post(`/org/proposals/${first}/approve`);
     assert.equal(again.status, 409);
     assert.match((await again.json()).error, /already decided/i);
     assert.equal((await employees()).length, team.length, "no second hire");
 
     // Review Focus 1: the cap is checked again at approval (4 now, cap 5)
     assert.equal((await call(hrUrl, "propose_hire", { ...hire, name: "Ziad", role: "Designer" })).isError, false);
-    const ziad = (await (await fetch(O + "/hr/proposals?status=pending")).json())[0];
+    const ziad = (await (await fetch(O + "/org/proposals?status=pending")).json())[0];
     assert.equal((await post("/employees", { name: "Extra", role: "helper" })).status, 200, "the boss hires one himself");
-    const capped = await post(`/hr/proposals/${ziad.id}/approve`);
+    const capped = await post(`/org/proposals/${ziad.id}/approve`);
     assert.equal(capped.status, 409);
     assert.match((await capped.json()).error, /5/);
     team = await employees();
     assert.equal(team.length, 5);
     assert.ok(!team.some((e) => e.name === "Ziad"));
-    assert.equal((await (await fetch(O + "/hr/proposals?status=pending")).json()).length, 1, "still waiting");
+    assert.equal((await (await fetch(O + "/org/proposals?status=pending")).json()).length, 1, "still waiting");
     // reject with a note
-    const rj = await post(`/hr/proposals/${ziad.id}/reject`, { note: "not now" });
+    const rj = await post(`/org/proposals/${ziad.id}/reject`, { note: "not now" });
     assert.equal(rj.status, 200);
     assert.equal((await rj.json()).status, "rejected");
 
     // Review Focus 2: retiring someone with a task in progress blocks the task with the "owner left" note
     assert.equal((await fetch(O + "/board/tasks/3", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ status: "doing" }) })).status, 200);
-    assert.equal((await call(hrUrl, "propose_change", { employee: "b", kind: "retire", reason: "idle" })).isError, false);
-    const ret = (await (await fetch(O + "/hr/proposals?status=pending")).json())[0];
+    assert.equal((await call(hrUrl, "propose_retire", { employee: "b", reason: "idle" })).isError, false);
+    const ret = (await (await fetch(O + "/org/proposals?status=pending")).json())[0];
     assert.equal(ret.kind, "retire");
-    assert.equal((await post(`/hr/proposals/${ret.id}/approve`)).status, 200);
+    assert.equal((await post(`/org/proposals/${ret.id}/approve`)).status, 200);
     assert.ok(!(await employees()).some((e) => e.id === "b"), "b left");
     const t3 = (await (await fetch(O + "/board")).json()).tasks.find((x) => x.id === 3);
     assert.equal(t3.status, "blocked");
     assert.match(t3.notes.at(-1).text, /left the office/);
     // HR cannot propose against itself
-    assert.equal((await call(hrUrl, "propose_change", { employee: "hr", kind: "retire", reason: "x" })).isError, true);
+    assert.equal((await call(hrUrl, "propose_retire", { employee: "hr", reason: "x" })).isError, true);
+    // the old address still answers, pointing at the new one
+    const old = await fetch(O + "/hr/proposals?status=pending", { redirect: "manual" });
+    assert.equal(old.status, 308);
+    assert.match(old.headers.get("location"), /\/org\/proposals\?status=pending$/);
     await fetch(`${api}/shutdown`, { method: "POST" });
     await sleep(1500);
   } catch (e) {
@@ -289,4 +293,101 @@ process.stdin.resume(); process.stdin.on("end", () => {
 console.log("org office ok");
 
 fs.rmSync(home, { recursive: true, force: true });
+
+// ---- the founder in a running office: the goal, a team proposal, applying hires, edits, retirements and the manager ----
+{
+  const { startOffice } = await import("./office-harness.mjs");
+  const H = 3600e3;
+  const sched = (id, owner) => ({ id, owner, title: `rec ${id}`, detail: "", when: "daily 03:00", review: true, enabled: true, lastRun: Date.now() });
+  const off = await startOffice({
+    employees: { f: "founder: true\n", m: "manager: true\n", x: "" },
+    config: { maxEmployees: 8 },
+    files: {
+      "data/integrations.json": JSON.stringify({ items: { canva: { added: true, method: "oauth", ok: true } } }),
+      "data/schedules.json": JSON.stringify([sched("s1", "x"), sched("s2", "x"), sched("s3", "m")]),
+    },
+  });
+  try {
+    const { cwd, get, post, put, call } = off;
+    // Review Focus 4: the goal set twice → one open founder task with the second text
+    assert.equal((await put("/company/goal", { text: "G-one: sell more courses" })).status, 200);
+    assert.equal((await put("/company/goal", { text: "G-two: sell more courses and ads" })).status, 200);
+    assert.equal(fs.readFileSync(path.join(cwd, "company", "goal.md"), "utf8").trim(), "G-two: sell more courses and ads");
+    assert.equal((await get("/company/goal")).text, "G-two: sell more courses and ads");
+    const goalTasks = (await get("/board")).tasks.filter((k) => k.owner === "f" && k.status !== "done" && /G-(one|two)/.test(k.detail));
+    assert.equal(goalTasks.length, 1, "one open task");
+    assert.match(goalTasks[0].detail, /G-two/);
+    assert.match((await call("f", "read_goal", {})).text, /G-two/);
+    const capsText = (await call("f", "list_capabilities", {})).text;
+    assert.match(capsText, /integration:canva/);
+    assert.match(capsText, /chrome/);
+
+    // a team of 4
+    const hire = (name, role, extra = {}) => ({ name, role, department: "المحتوى", prompt: `You are ${name}.`, ...extra });
+    assert.equal((await call("m", "propose_team", { reason: "r", hires: [hire("Zed", "z")] })).isError, true, "only the founder");
+    const team = await call("f", "propose_team", { reason: "the goal needs content", hires: [
+      hire("Hala", "planner", { capabilities: ["integration:canva"], schedules: [{ when: "weekly thu 11:00", title: "Plan next week", detail: "plan", review: false }] }),
+      hire("Badr", "writer"), hire("Sami", "designer"), hire("Lina", "editor"),
+    ] });
+    assert.equal(team.isError, false, team.text);
+    const pending = await get("/org/proposals?status=pending");
+    assert.equal(pending.length, 4);
+    const group = pending[0].group;
+    assert.ok(Number.isInteger(group) && pending.every((p) => p.group === group), "one group");
+    // a single hire waiting on Canva
+    assert.equal((await call("f", "propose_hire", { ...hire("Dina", "illustrator"), reason: "r", capabilities: ["integration:canva"] })).isError, false);
+    const dina = (await get("/org/proposals?status=pending")).find((p) => p.hire.name === "Dina");
+
+    // Review Focus 1: the boss hires two himself, so the cap (8) is reached after 3 of the 4
+    for (const n of ["Extra1", "Extra2"]) assert.equal((await post("/employees", { name: n, role: "helper" })).status, 200);
+    const ga = await post(`/org/groups/${group}/approve`, {});
+    assert.equal(ga.status, 200);
+    const { applied, refused } = await ga.json();
+    assert.equal(applied.length, 3);
+    assert.equal(refused.length, 1);
+    assert.match(refused[0].error, /8/);
+    assert.equal((await get(`/org/proposals?status=pending`)).filter((p) => p.group === group).length, 1, "the refused one stays pending");
+    let roster = await get("/employees");
+    const hala = roster.find((e) => e.name === "Hala");
+    assert.ok(hala && roster.some((e) => e.name === "Sami") && !roster.some((e) => e.name === "Lina"));
+    const halaMd = fs.readFileSync(path.join(off.home, "employees", hala.id, "agent.md"), "utf8");
+    assert.match(halaMd, /^integrations: canva$/m, "the capability was given");
+    assert.match(halaMd, /^capabilities: integration:canva$/m);
+    const schedules = await get("/schedules");
+    assert.ok(schedules.some((s) => s.owner === hala.id && s.when === "weekly thu 11:00" && s.enabled && s.review === false), "her recurring work is on the schedule");
+
+    // an edit that only changes capabilities (Chrome)
+    assert.equal((await call("f", "propose_change", { employee: hala.id, reason: "needs the browser", change: { capabilities: ["chrome"] } })).isError, false);
+    const ed = (await get("/org/proposals?status=pending")).find((p) => p.kind === "edit");
+    assert.equal((await post(`/org/proposals/${ed.id}/approve`, {})).status, 200);
+    const halaMd2 = fs.readFileSync(path.join(off.home, "employees", hala.id, "agent.md"), "utf8");
+    assert.match(halaMd2, /^chrome: true$/m);
+
+    // Review Focus 3: retiring the owner of two schedules disables both, and leaves the others alone
+    assert.equal((await call("f", "propose_retire", { employee: "x", reason: "idle" })).isError, false);
+    const rt = (await get("/org/proposals?status=pending")).find((p) => p.kind === "retire");
+    assert.equal((await post(`/org/proposals/${rt.id}/approve`, {})).status, 200);
+    const after = await get("/schedules");
+    assert.deepEqual(after.filter((s) => s.owner === "x").map((s) => s.enabled), [false, false]);
+    assert.equal(after.find((s) => s.id === "s3").enabled, true);
+
+    // Review Focus 2: Canva disconnected before the approval → refused, nothing created (x left, so the cap has room)
+    assert.equal((await fetch(`${off.api}/integrations/canva`, { method: "DELETE" })).status, 200);
+    const dn = await post(`/org/proposals/${dina.id}/approve`, {});
+    assert.equal(dn.status, 409);
+    assert.match((await dn.json()).error, /canva/i);
+    assert.ok(!(await get("/employees")).some((e) => e.name === "Dina"));
+
+    // appoint a manager: the previous one is relieved
+    assert.equal((await call("f", "propose_manager", { employee: hala.id, reason: "the team has more than 3 people" })).isError, false);
+    const ap = (await get("/org/proposals?status=pending")).find((p) => p.kind === "appoint_manager");
+    assert.equal((await post(`/org/proposals/${ap.id}/approve`, {})).status, 200);
+    roster = await get("/employees");
+    assert.equal(roster.find((e) => e.id === hala.id).manager, true);
+    assert.equal(roster.find((e) => e.id === "m").manager, false);
+    assert.match((await call("f", "team_stats", {})).text, new RegExp(hala.id));
+  } catch (e) { console.error(off.log().slice(-3000)); throw e; }
+  finally { await off.stop(); }
+}
+console.log("org founder office ok");
 console.log("org ok");

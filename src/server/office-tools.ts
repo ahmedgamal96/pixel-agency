@@ -7,6 +7,7 @@ import fs from "node:fs";
 import { writeFileAtomicSync } from "./fsutil.js";
 import { t } from "./runtime.js";
 import type { Proposal, teamStats } from "./org.js";
+import type { Capability } from "./capabilities.js";
 
 export interface Colleagues {
   list(): Employee[];
@@ -20,13 +21,19 @@ export interface Colleagues {
   capBlock(): string | undefined; // past the office's daily cap: nothing is started by anyone but the boss
   gatewayUrl(self: Employee, id: string): string; // where an employee's session reaches an integration (the gateway adds the credentials)
   mcpUrl(self: Employee): string; // where an engine that is a separate program reaches this employee's office tools
-  // HR (hr.ts): a proposal for Ahmed to decide (validated and stored by the office), the proposals so far, and the team's numbers
-  propose(by: Employee, p: unknown): { ok: true; id: number } | { ok: false; error: string };
+  // the founder (org.ts): proposals for Ahmed to decide (validated and stored by the office; a team is one group), the proposals
+  // so far, the team's numbers, the company goal and the capability catalogue
+  propose(by: Employee, p: unknown): Proposed;
+  proposeTeam(by: Employee, hires: unknown[]): Proposed;
+  goal(): string;
+  capabilities(): Capability[];
   proposals(status?: Proposal["status"]): Proposal[];
   stats(days: number): ReturnType<typeof teamStats>;
 }
 
-export const OFFICE_TOOLS = ["remember", "propose_idea", "list_ideas", "promote_idea", "review_idea", "edit_idea", "list_colleagues", "message_colleague", "raise_hand", "share_note", "read_notes", "edit_note", "delete_note", "list_tasks", "update_task", "assign_task", "start_task", "colleague_activity", "team_stats", "propose_hire", "propose_change", "list_proposals"].map((n) => `mcp__office__${n}`);
+export type Proposed = { ok: true; ids: number[]; group?: number } | { ok: false; error: string };
+
+export const OFFICE_TOOLS = ["remember", "propose_idea", "list_ideas", "promote_idea", "review_idea", "edit_idea", "list_colleagues", "message_colleague", "raise_hand", "share_note", "read_notes", "edit_note", "delete_note", "list_tasks", "update_task", "assign_task", "start_task", "colleague_activity", "read_goal", "list_capabilities", "team_stats", "propose_team", "propose_hire", "propose_change", "propose_retire", "propose_manager", "list_proposals"].map((n) => `mcp__office__${n}`);
 
 const text = (s: string, isError = false) => ({ content: [{ type: "text" as const, text: s }], ...(isError ? { isError: true } : {}) });
 
@@ -58,40 +65,68 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
   };
   const taskLine = (k: Task) => `#${k.id} [${k.status}] ${k.title} — ${nameOf(k.owner)}${k.after?.length ? ` (${t("server.board.afterTag")} ${k.after.map((d) => "#" + d).join(", ")})` : ""}${k.notes.length ? ` (${t("server.board.lastNote")}: ${k.notes[k.notes.length - 1].text.slice(0, 160)})` : ""}`;
   const notManager = () => text(t("server.board.managerOnly"), true);
-  const notHr = () => text(t("server.hr.hrOnly"), true);
-  const proposed = (r: { ok: true; id: number } | { ok: false; error: string }) => (r.ok ? text(t("server.hr.proposed", { id: r.id })) : text(r.error, true));
-  const proposalLine = (p: Proposal) => `#${p.id} [${p.status}] ${p.kind} — ${p.hire ? `${p.hire.name} (${p.hire.role}, ${p.hire.department})` : nameOf(p.target ?? "")} — ${p.reason.replace(/\s+/g, " ").slice(0, 200)}${p.result ? ` → ${p.result}` : ""}`;
+  const notFounder = () => text(t("server.org.founderOnly"), true);
+  const proposed = (r: Proposed) => (r.ok ? text(r.group !== undefined ? t("server.org.proposedTeam", { ids: r.ids.map((x) => "#" + x).join(", "), group: r.group }) : t("server.org.proposed", { id: r.ids[0] })) : text(r.error, true));
+  const who = (name: string) => { const key = slug(name); return colleagues.list().find((e) => e.cfg.id === key || slug(e.cfg.name) === key)?.cfg.id ?? name; };
+  const proposalLine = (p: Proposal) => `#${p.id}${p.group !== undefined ? ` (team ${p.group})` : ""} [${p.status}] ${p.kind} — ${p.hire ? `${p.hire.name} (${p.hire.role}, ${p.hire.department})` : nameOf(p.target ?? "")} — ${p.reason.replace(/\s+/g, " ").slice(0, 200)}${p.result ? ` → ${p.result}` : ""}`;
+  const scheduleSchema = z.object({ when: z.string().describe(t("server.org.whenDesc")), title: z.string(), detail: z.string(), review: z.boolean().describe(t("server.org.reviewDesc")) });
+  const hireShape = {
+    name: z.string(), role: z.string(), department: z.string(),
+    prompt: z.string().describe(t("server.org.promptDesc")),
+    model: z.string().optional(), fallback_model: z.string().optional(),
+    permission_mode: z.enum(["default", "plan", "acceptEdits"]).optional(),
+    capabilities: z.array(z.string()).optional().describe(t("server.org.capsDesc")),
+    schedules: z.array(scheduleSchema).optional(),
+  };
+  type HireIn = { name: string; role: string; department: string; prompt: string; model?: string; fallback_model?: string; permission_mode?: string; capabilities?: string[]; schedules?: unknown[] };
+  const hireOf = (h: HireIn) => ({ name: h.name, role: h.role, department: h.department, prompt: h.prompt, model: h.model, fallbackModel: h.fallback_model, permissionMode: h.permission_mode, capabilities: h.capabilities, schedules: h.schedules });
   return [
-      // ---- HR: only the office's HR employee (cfg.founder) may use these ----
-      tool("team_stats", t("server.hr.statsDesc"), { days: z.number().optional().describe(t("server.hr.daysDesc")) }, async ({ days }) => {
-        if (!self.cfg.founder) return notHr();
+      // ---- the founder: only the office's founder (cfg.founder) may use these ----
+      tool("read_goal", t("server.org.goalDesc"), {}, async () => {
+        if (!self.cfg.founder) return notFounder();
+        return text(colleagues.goal() || t("server.org.noGoal"));
+      }),
+      tool("list_capabilities", t("server.org.listCapsDesc"), {}, async () => {
+        if (!self.cfg.founder) return notFounder();
+        return text(colleagues.capabilities().map((c) => `- ${c.id} — ${c.title}${c.external ? " [external]" : ""}${c.available ? "" : ` [NOT available: ${c.why ?? "not set up"}]`}: ${c.description}`).join("\n"));
+      }),
+      tool("team_stats", t("server.org.statsDesc"), { days: z.number().optional().describe(t("server.org.daysDesc")) }, async ({ days }) => {
+        if (!self.cfg.founder) return notFounder();
         const st = colleagues.stats(Math.min(90, Math.max(1, Math.round(days ?? 7))));
         return text(JSON.stringify({ ...st, members: st.members.map((m) => ({ ...m, lastActive: m.lastActive ? new Date(m.lastActive).toISOString().slice(0, 16) : null })) }, null, 1));
       }),
-      tool("propose_hire", t("server.hr.hireDesc"), {
-        name: z.string(), role: z.string(), department: z.string(),
-        prompt: z.string().describe(t("server.hr.promptDesc")),
-        reason: z.string().describe(t("server.hr.reasonDesc")),
-        model: z.string().optional(), fallback_model: z.string().optional(),
-        permission_mode: z.enum(["default", "plan", "acceptEdits"]).optional(),
-      }, async ({ name, role, department, prompt, reason, model, fallback_model, permission_mode }) => {
-        if (!self.cfg.founder) return notHr();
-        return proposed(colleagues.propose(self, { kind: "hire", reason, hire: { name, role, department, prompt, model, fallbackModel: fallback_model, permissionMode: permission_mode } }));
+      tool("propose_team", t("server.org.teamDesc"), { reason: z.string().describe(t("server.org.reasonDesc")), hires: z.array(z.object(hireShape)).min(1).max(12) }, async ({ reason, hires }) => {
+        if (!self.cfg.founder) return notFounder();
+        return proposed(colleagues.proposeTeam(self, hires.map((h) => ({ kind: "hire", reason, hire: hireOf(h) }))));
       }),
-      tool("propose_change", t("server.hr.changeDesc"), {
-        employee: z.string(), kind: z.enum(["edit", "retire"]),
-        reason: z.string().describe(t("server.hr.reasonDesc")),
-        prompt: z.string().optional().describe(t("server.hr.promptDesc")),
-      }, async ({ employee, kind, reason, prompt }) => {
-        if (!self.cfg.founder) return notHr();
-        const key = slug(employee);
-        const target = colleagues.list().find((e) => e.cfg.id === key || slug(e.cfg.name) === key);
-        return proposed(colleagues.propose(self, { kind, reason, target: target?.cfg.id ?? employee, ...(prompt ? { change: { prompt } } : {}) }));
+      tool("propose_hire", t("server.org.hireDesc"), { ...hireShape, reason: z.string().describe(t("server.org.reasonDesc")) }, async (h) => {
+        if (!self.cfg.founder) return notFounder();
+        return proposed(colleagues.propose(self, { kind: "hire", reason: h.reason, hire: hireOf(h) }));
       }),
-      tool("list_proposals", t("server.hr.listDesc"), { status: z.enum(["pending", "approved", "rejected"]).optional() }, async ({ status }) => {
-        if (!self.cfg.founder) return notHr();
+      tool("propose_change", t("server.org.changeDesc"), {
+        employee: z.string(), reason: z.string().describe(t("server.org.reasonDesc")),
+        change: z.object({
+          role: z.string().optional(), department: z.string().optional(), prompt: z.string().optional().describe(t("server.org.promptDesc")),
+          model: z.string().optional(), fallback_model: z.string().optional(),
+          capabilities: z.array(z.string()).optional().describe(t("server.org.capsDesc")), schedules: z.array(scheduleSchema).optional(),
+        }),
+      }, async ({ employee, reason, change }) => {
+        if (!self.cfg.founder) return notFounder();
+        const { fallback_model, ...rest } = change;
+        return proposed(colleagues.propose(self, { kind: "edit", reason, target: who(employee), change: { ...rest, ...(fallback_model !== undefined ? { fallbackModel: fallback_model } : {}) } }));
+      }),
+      tool("propose_retire", t("server.org.retireDesc"), { employee: z.string(), reason: z.string().describe(t("server.org.reasonDesc")) }, async ({ employee, reason }) => {
+        if (!self.cfg.founder) return notFounder();
+        return proposed(colleagues.propose(self, { kind: "retire", reason, target: who(employee) }));
+      }),
+      tool("propose_manager", t("server.org.managerDesc"), { employee: z.string(), reason: z.string().describe(t("server.org.reasonDesc")) }, async ({ employee, reason }) => {
+        if (!self.cfg.founder) return notFounder();
+        return proposed(colleagues.propose(self, { kind: "appoint_manager", reason, target: who(employee) }));
+      }),
+      tool("list_proposals", t("server.org.listDesc"), { status: z.enum(["pending", "approved", "rejected"]).optional() }, async ({ status }) => {
+        if (!self.cfg.founder) return notFounder();
         const list = colleagues.proposals(status);
-        return text(list.length ? list.slice(-50).map(proposalLine).join("\n") : t("server.hr.none"));
+        return text(list.length ? list.slice(-50).map(proposalLine).join("\n") : t("server.org.none"));
       }),
       tool("list_colleagues", t("server.office.listDesc"), {}, async () => {
         const rows = others().map((e) => `- ${e.cfg.name} (${e.cfg.role}) — ${e.status}`);

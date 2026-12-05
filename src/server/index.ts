@@ -15,7 +15,7 @@ import { initRuntime, t } from "./runtime.js";
 import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { teamStats, validateProposal, type Proposal } from "./org.js";
+import { teamStats, validateProposal, type Proposal, type ScheduleSpec, type Change } from "./org.js";
 import { listCapabilities, applyCapabilities } from "./capabilities.js";
 import { officeToolDefs } from "./office-tools.js";
 import { initSkills, skillCatalog, viewOfSkill, skillById, previewSkill, installSkill, uninstallSkill, installedIds } from "./skills.js";
@@ -226,34 +226,130 @@ const colleaguesOf = (o: OfficeRt) => ({
   countDiscovery: () => { const c = cycleOf(o); if (c.phase === "discovering") saveCycle(o, { ...c, tasks: c.tasks + 1 }); },
   mcpUrl: (self: Employee) => `http://127.0.0.1:${settings.port}/mcp/${mcpToken(self)}`,
   gatewayUrl: (self: Employee, id: string) => `http://127.0.0.1:${settings.port}/gw/${mcpToken(self)}/${id}`,
-  propose: (by: Employee, p: unknown) => propose(o, by, p),
-  proposals: (status?: Proposal["status"]) => loadHr(o).proposals.filter((x) => !status || x.status === status),
+  propose: (by: Employee, p: unknown) => propose(o, by, [p]),
+  proposeTeam: (by: Employee, items: unknown[]) => propose(o, by, items, true),
+  proposals: (status?: Proposal["status"]) => loadOrg(o).proposals.filter((x) => !status || x.status === status),
+  goal: () => readGoal(o),
+  capabilities: () => capabilitiesNow(),
   stats: (days: number) => teamStats(o.board.tasks, [...o.employees.values()].map((e) => ({ id: e.cfg.id, name: e.cfg.name, department: e.cfg.department, lastActivity: e.lastActivity })), Date.now(), days, isParkNote),
 });
 
-// ---- HR proposals (hr.ts): kept in hr.json per office; Ahmed decides, the office applies them with its own hire / edit / fire ----
-interface HrDoc { next: number; proposals: Proposal[] }
-const hrFile = (o: OfficeRt) => path.join(o.store.dir, "hr.json");
-const loadHr = (o: OfficeRt): HrDoc => readJsonSafe<HrDoc>(hrFile(o), () => ({ next: 1, proposals: [] }), { validate: (d) => !!d && typeof (d as HrDoc).next === "number" && Array.isArray((d as HrDoc).proposals), label: "hr" });
-const saveHr = (o: OfficeRt, doc: HrDoc) => writeJsonAtomicSync(hrFile(o), doc);
+// ---- the founder's proposals (org.ts): kept in org.json per office (hr.json before Phase 3); Ahmed decides, the office applies them
+interface OrgDoc { next: number; nextGroup?: number; proposals: Proposal[] }
+const orgFile = (o: OfficeRt) => path.join(o.store.dir, "org.json");
+const okDoc = (d: unknown) => !!d && typeof (d as OrgDoc).next === "number" && Array.isArray((d as OrgDoc).proposals);
+const loadOrg = (o: OfficeRt): OrgDoc => fs.existsSync(orgFile(o)) || !fs.existsSync(path.join(o.store.dir, "hr.json"))
+  ? readJsonSafe<OrgDoc>(orgFile(o), () => ({ next: 1, proposals: [] }), { validate: okDoc, label: "org" })
+  : readJsonSafe<OrgDoc>(path.join(o.store.dir, "hr.json"), () => ({ next: 1, proposals: [] }), { validate: okDoc, label: "hr" });
+const saveOrg = (o: OfficeRt, doc: OrgDoc) => writeJsonAtomicSync(orgFile(o), doc);
 // The park note is in the office's language: it is told by the text before its first placeholder.
 const isParkNote = (text: string) => { const head = t("server.fallback.waiting", { time: "\u0000" }).split("\u0000")[0].trim(); return !!head && text.includes(head); };
 // The capability catalogue as it stands now: Chrome, and every Integration Market entry (available = connected and working).
 const capabilitiesNow = () => listCapabilities({
   integrations: listIntegrations().map((i) => ({ id: i.id, name: i.name, connected: i.added && i.ok !== false, writes: !i.readOnly && (i.tools ? i.tools.write > 0 : true) })),
 });
-function propose(o: OfficeRt, by: Employee, p: unknown): { ok: true; id: number } | { ok: false; error: string } {
-  if (!by.cfg.founder) return { ok: false, error: t("server.hr.hrOnly") };
-  const doc = loadHr(o);
-  const r = validateProposal({ ...(p as object), by: by.cfg.id }, {
-    employeeIds: [...o.employees.keys()], headcount: o.employees.size, max: settings.maxEmployees,
-    pending: doc.proposals.filter((x) => x.status === "pending"), founderId: by.cfg.id, capabilities: capabilitiesNow(),
-  });
-  if (!r.ok) return r;
-  const prop: Proposal = { ...r.value, id: doc.next, status: "pending", created: Date.now() };
-  saveHr(o, { next: doc.next + 1, proposals: [...doc.proposals, prop] });
-  broadcast({ type: "board", office: o.def.id, board: boardPayload(o) }); // the UI and the bot see a new proposal with the board
-  return { ok: true, id: prop.id };
+const founderOf = (o: OfficeRt) => [...o.employees.values()].find((e) => e.cfg.founder);
+const orgCtx = (o: OfficeRt, pending: Proposal[]) => ({
+  employeeIds: [...o.employees.keys()], headcount: o.employees.size, max: settings.maxEmployees, pending,
+  founderId: founderOf(o)?.cfg.id, capabilities: capabilitiesNow(),
+});
+// One or more proposals from the founder. A team is checked as a whole (each hire counts the ones before it) and stored as one group,
+// or not at all.
+function propose(o: OfficeRt, by: Employee, items: unknown[], team = false): { ok: true; ids: number[]; group?: number } | { ok: false; error: string } {
+  if (!by.cfg.founder) return { ok: false, error: t("server.org.founderOnly") };
+  if (!items.length) return { ok: false, error: "nothing to propose" };
+  const doc = loadOrg(o);
+  const group = team ? (doc.nextGroup ?? 1) : undefined;
+  const pending = doc.proposals.filter((x) => x.status === "pending");
+  const made: Proposal[] = [];
+  for (const [i, p] of items.entries()) {
+    const r = validateProposal({ ...(p as object), by: by.cfg.id, ...(group !== undefined ? { group } : {}) }, orgCtx(o, [...pending, ...made]));
+    if (!r.ok) return { ok: false, error: items.length > 1 ? `#${i + 1}: ${r.error}` : r.error };
+    made.push({ ...r.value, id: doc.next + i, status: "pending", created: Date.now() });
+  }
+  saveOrg(o, { next: doc.next + made.length, nextGroup: group !== undefined ? group + 1 : doc.nextGroup, proposals: [...doc.proposals, ...made] });
+  broadcast({ type: "board", office: o.def.id, board: boardPayload(o) }); // the UI and the bot see new proposals with the board
+  return { ok: true, ids: made.map((x) => x.id), ...(group !== undefined ? { group } : {}) };
+}
+
+// Approving one proposal: checked again against the office as it is now (the cap, the employee, the capabilities), marked decided
+// before anything is applied (a second click finds it decided), then applied with the office's own hire / edit / fire.
+async function approveProposal(o: OfficeRt, id: number): Promise<{ ok: true; p: Proposal } | { ok: false; status: number; error: string }> {
+  const doc = loadOrg(o);
+  const p = doc.proposals.find((x) => x.id === id);
+  if (!p) return { ok: false, status: 404, error: t("server.notFound") };
+  if (p.status !== "pending") return { ok: false, status: 409, error: t("server.org.alreadyDecided", { id: p.id }) };
+  if (p.kind === "hire" && o.employees.size >= settings.maxEmployees) return { ok: false, status: 409, error: t("server.org.cap", { max: settings.maxEmployees }) };
+  const target = p.target ? o.employees.get(p.target) : undefined;
+  if (p.kind !== "hire" && (!target || target.cfg.founder)) return { ok: false, status: 409, error: t("server.org.targetGone", { id: p.target ?? "" }) };
+  const again = validateProposal(p, orgCtx(o, []));
+  if (!again.ok) return { ok: false, status: 409, error: again.error };
+  p.status = "approved";
+  p.decided = Date.now();
+  saveOrg(o, doc);
+  try { p.result = await applyProposal(o, p, target); }
+  catch (err) { p.result = `failed: ${(err as Error).message}`; console.error(`[org] proposal #${p.id}: ${(err as Error).message}`); }
+  saveOrg(o, { ...loadOrg(o), proposals: loadOrg(o).proposals.map((x) => (x.id === p.id ? p : x)) });
+  decided(o, p, target?.cfg.name);
+  return { ok: true, p };
+}
+function decided(o: OfficeRt, p: Proposal, targetName?: string) {
+  logEvent(o, { kind: "org_decided", emp: p.target, empName: p.hire?.name ?? targetName, by: "user", data: { id: p.id, proposal: p.kind, status: p.status } });
+  broadcast({ type: "board", office: o.def.id, board: boardPayload(o) });
+}
+async function applyProposal(o: OfficeRt, p: Proposal, target?: Employee): Promise<string> {
+  if (p.kind === "hire" && p.hire) {
+    const h = p.hire; // HireSpec fields only: never manager or founder; tools only from the catalogue
+    const e = hireEmployee(o, { name: h.name, role: h.role, prompt: h.prompt, department: h.department, model: pickModel(h.model), fallbackModel: pickModel(h.fallbackModel), permissionMode: h.permissionMode }, "user");
+    if (h.capabilities.length) await saveEmployee(o, e, applyCapabilities(e.cfg, h.capabilities));
+    setSchedulesOf(o, e.cfg.id, h.schedules, `org${p.id}`);
+    return e.cfg.id;
+  }
+  if (!target) throw new Error("the employee left");
+  if (p.kind === "edit" && p.change) {
+    await editEmployee(o, target, p.change, "user");
+    if (p.change.schedules) setSchedulesOf(o, target.cfg.id, p.change.schedules, `org${p.id}`);
+    return target.cfg.id;
+  }
+  if (p.kind === "retire") {
+    const id = target.cfg.id;
+    const r = await fireEmployee(o, target, "user");
+    return r.archived ?? id;
+  }
+  if (p.kind === "appoint_manager") { await appointManager(o, target); return target.cfg.id; }
+  throw new Error(`cannot apply ${p.kind}`);
+}
+// An employee's recurring work from a proposal replaces what that employee had.
+function setSchedulesOf(o: OfficeRt, owner: string, list: ScheduleSpec[], prefix: string) {
+  const now = Date.now();
+  const kept = loadSchedules(o).filter((s) => s.owner !== owner);
+  saveSchedules(o, [...kept, ...list.map((s, i): Schedule => ({ id: `${prefix}-${i + 1}`, owner, title: s.title, detail: s.detail, when: s.when, review: s.review, enabled: true, lastRun: now }))]);
+}
+// One project manager per office: appointing a new one relieves the previous.
+async function appointManager(o: OfficeRt, e: Employee) {
+  for (const other of o.employees.values()) if (other !== e && other.cfg.manager) await saveEmployee(o, other, { ...other.cfg, manager: false });
+  if (!e.cfg.manager) await saveEmployee(o, e, { ...e.cfg, manager: true });
+}
+
+// ---- the company goal: company/goal.md in the office cwd; a new goal gives the founder one open "review the team" task ----
+const goalFile = (o: OfficeRt) => path.join(o.def.cwd, "company", "goal.md");
+const readGoal = (o: OfficeRt) => { try { return fs.readFileSync(goalFile(o), "utf8").trim(); } catch { return ""; } };
+function setGoal(o: OfficeRt, text: string): Task | undefined {
+  fs.mkdirSync(path.dirname(goalFile(o)), { recursive: true });
+  writeFileAtomicSync(goalFile(o), text.trim() + "\n");
+  const f = founderOf(o);
+  if (!f) return undefined;
+  const title = t("server.org.goalTask");
+  const open = o.board.tasks.find((k) => k.owner === f.cfg.id && k.title === title && k.status !== "done");
+  const detail = t("server.org.goalTaskDetail", { goal: text.trim() });
+  if (open) {
+    o.board.updateTask(open.id, { detail }, "user");
+    if (open.status !== "doing") { if (open.status !== "todo") o.board.updateTask(open.id, { status: "todo" }, "user"); launch(o, open); }
+    return open;
+  }
+  const k = o.board.addTask(f.cfg.id, title, detail, "user", false);
+  launch(o, k);
+  return k;
 }
 
 // Office tools for engines that run as a separate program (Codex): the same definitions Claude gets in-process, served over
@@ -1319,7 +1415,8 @@ app.delete("/api/integrations/:id", (req, res) => {
   for (const o of offices.values()) for (const e of o.employees.values()) {
     if (!e.cfg.integrations?.includes(id)) continue;
     const ids = e.cfg.integrations.filter((x) => x !== id);
-    const cfg: EmployeeConfig = { ...e.cfg, integrations: ids.length ? ids : undefined };
+    const caps = e.cfg.capabilities?.filter((x) => x !== `integration:${id}`);
+    const cfg: EmployeeConfig = { ...e.cfg, integrations: ids.length ? ids : undefined, capabilities: caps?.length ? caps : undefined };
     writeAgentFile(cfg); e.setConfigQuietly(cfg);
   }
   res.json({ integration: view });
@@ -1363,42 +1460,71 @@ r.post("/employees/:id/reset", async (req: OReq, res) => {
 });
 
 // ---- HR: hire / update / fire / skills ----
-// HR proposals waiting for (or past) Ahmed's decision. Approving applies one through the office's own hire / edit / fire.
-r.get("/hr/proposals", (req: OReq, res) => {
+// The founder's proposals, for Ahmed (and the bot). Approving applies one through the office's own hire / edit / fire.
+r.get("/org/proposals", (req: OReq, res) => {
   const o = officeOf(req);
   if (!o) return res.status(404).json({ error: t("server.notFound") });
   const status = String(req.query.status ?? "");
-  res.json(loadHr(o).proposals.filter((x) => !status || x.status === status));
+  res.json(loadOrg(o).proposals.filter((x) => !status || x.status === status));
 });
-for (const verdict of ["approve", "reject"] as const) r.post(`/hr/proposals/:id/${verdict}`, async (req: OReq, res) => {
+r.post("/org/proposals/:id/approve", async (req: OReq, res) => {
   const o = officeOf(req);
   if (!o) return res.status(404).json({ error: t("server.notFound") });
-  const doc = loadHr(o);
+  const r2 = await approveProposal(o, Number(req.params.id));
+  if (!r2.ok) return res.status(r2.status).json({ error: r2.error });
+  res.json(r2.p);
+});
+r.post("/org/proposals/:id/reject", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const doc = loadOrg(o);
   const p = doc.proposals.find((x) => x.id === Number(req.params.id));
   if (!p) return res.status(404).json({ error: t("server.notFound") });
-  if (p.status !== "pending") return res.status(409).json({ error: t("server.hr.alreadyDecided", { id: p.id }) });
-  const target = p.target ? o.employees.get(p.target) : undefined;
-  if (verdict === "approve") {
-    // checked again now: the team may have changed since HR proposed
-    if (p.kind === "hire" && o.employees.size >= settings.maxEmployees) return res.status(409).json({ error: t("server.hr.cap", { max: settings.maxEmployees }) });
-    if (p.kind !== "hire" && (!target || target.cfg.founder)) return res.status(409).json({ error: t("server.hr.targetGone", { id: p.target ?? "" }) });
-  }
-  // decided before anything is applied, so a second click finds it decided
-  p.status = verdict === "approve" ? "approved" : "rejected";
+  if (p.status !== "pending") return res.status(409).json({ error: t("server.org.alreadyDecided", { id: p.id }) });
+  p.status = "rejected";
   p.decided = Date.now();
-  if (verdict === "reject") p.result = clean(req.body?.note, 500) || undefined;
-  saveHr(o, doc);
-  if (verdict === "approve") {
-    if (p.kind === "hire" && p.hire) {
-      const h = p.hire; // HireSpec fields only: no integrations, no Chrome, never manager or HR
-      p.result = hireEmployee(o, { name: h.name, role: h.role, prompt: h.prompt, department: h.department, model: pickModel(h.model), fallbackModel: pickModel(h.fallbackModel), permissionMode: h.permissionMode }, "user").cfg.id;
-    } else if (p.kind === "edit" && target) { await editEmployee(o, target, { prompt: p.change?.prompt }, "user"); p.result = target.cfg.id; }
-    else if (p.kind === "retire" && target) p.result = (await fireEmployee(o, target, "user")).archived ?? target.cfg.id;
-    saveHr(o, { ...loadHr(o), proposals: loadHr(o).proposals.map((x) => (x.id === p.id ? p : x)) });
-  }
-  logEvent(o, { kind: "hr_decided", emp: p.target, empName: p.hire?.name ?? target?.cfg.name, by: "user", data: { id: p.id, proposal: p.kind, status: p.status } });
-  broadcast({ type: "board", office: o.def.id, board: boardPayload(o) });
+  p.result = clean(req.body?.note, 2000) || undefined;
+  saveOrg(o, doc);
+  decided(o, p, p.target ? o.employees.get(p.target)?.cfg.name : undefined);
   res.json(p);
+});
+// A team: its pending proposals in id order, each checked again; one refused (the cap, a capability gone) stops only itself.
+r.post("/org/groups/:group/approve", async (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const g = Number((req.params as Record<string, string>).group);
+  const ids = loadOrg(o).proposals.filter((x) => x.group === g && x.status === "pending").map((x) => x.id).sort((a, b) => a - b);
+  if (!ids.length) return res.status(409).json({ error: t("server.org.groupDecided", { group: g }) });
+  const applied: number[] = [], refused: Array<{ id: number; error: string }> = [];
+  for (const id of ids) { const r2 = await approveProposal(o, id); if (r2.ok) applied.push(id); else refused.push({ id, error: r2.error }); }
+  res.json({ applied, refused });
+});
+r.post("/org/groups/:group/reject", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const g = Number((req.params as Record<string, string>).group), doc = loadOrg(o), note = clean(req.body?.note, 2000) || undefined;
+  const list = doc.proposals.filter((x) => x.group === g && x.status === "pending");
+  if (!list.length) return res.status(409).json({ error: t("server.org.groupDecided", { group: g }) });
+  for (const p of list) { p.status = "rejected"; p.decided = Date.now(); p.result = note; }
+  saveOrg(o, doc);
+  for (const p of list) decided(o, p);
+  res.json({ rejected: list.map((p) => p.id) });
+});
+// the Phase 2 addresses, for one release
+r.all(/^\/hr\/proposals(.*)$/, (req: OReq, res) => res.redirect(308, req.originalUrl.replace("/hr/proposals", "/org/proposals")));
+// The company goal: what the founder builds the team for.
+r.get("/company/goal", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  res.json({ text: readGoal(o) });
+});
+r.put("/company/goal", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const text = clean(req.body?.text, 20000);
+  if (!text) return res.status(400).json({ error: t("server.org.goalEmpty") });
+  const k = setGoal(o, text);
+  res.json({ text, task: k?.id ?? null });
 });
 
 // Hire, edit and fire, shared by the boss's own routes and by approved HR proposals (`by` is who the activity log names).
@@ -1429,9 +1555,14 @@ async function saveEmployee(o: OfficeRt, e: Employee, cfg: EmployeeConfig) {
   syncAgents(o);
   broadcast({ type: "roster", office: o.def.id, employees: roster(o) });
 }
-async function editEmployee(o: OfficeRt, e: Employee, patch: { prompt?: string }, _by: string): Promise<void> {
-  const cfg: EmployeeConfig = { ...e.cfg };
+async function editEmployee(o: OfficeRt, e: Employee, patch: Change, _by: string): Promise<void> {
+  let cfg: EmployeeConfig = { ...e.cfg };
   if (patch.prompt) cfg.systemPrompt = patch.prompt;
+  if (patch.role) cfg.role = patch.role;
+  if (patch.department) cfg.department = patch.department;
+  if (patch.model) cfg.model = pickModel(patch.model) ?? cfg.model;
+  if (patch.fallbackModel) cfg.fallbackModel = pickModel(patch.fallbackModel) ?? cfg.fallbackModel;
+  if (patch.capabilities) cfg = applyCapabilities(cfg, patch.capabilities);
   await saveEmployee(o, e, cfg);
 }
 async function fireEmployee(o: OfficeRt, e: Employee, by: string): Promise<{ archived: string | null }> {
@@ -1445,6 +1576,9 @@ async function fireEmployee(o: OfficeRt, e: Employee, by: string): Promise<{ arc
   o.store.setSession(e.cfg.id, undefined);
   o.store.deleteHistory(e.cfg.id);
   const archived = e.cfg.dir ? archiveEmployeeDir(e.cfg.dir) : null;
+  // their recurring work stops with them (kept, switched off, so it can be handed to someone else)
+  const list = loadSchedules(o);
+  if (list.some((x) => x.owner === e.cfg.id && x.enabled)) saveSchedules(o, list.map((x) => (x.owner === e.cfg.id ? { ...x, enabled: false } : x)));
   syncAgents(o);
   broadcast({ type: "roster", office: o.def.id, employees: roster(o) });
   return { archived };
