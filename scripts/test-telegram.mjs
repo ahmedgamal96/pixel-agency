@@ -31,7 +31,7 @@ assert.ok(problemCard(null, quota).length > 0);
 console.log("telegram format ok");
 
 // ---- handleUpdate with recording fakes ----
-function fakes(tasks) {
+function fakes(tasks, props = []) {
   const calls = { office: [], tg: [] };
   const rec = (who, name, ret) => (...a) => { calls[who].push([name, ...a]); return Promise.resolve(typeof ret === "function" ? ret(...a) : ret); };
   const office = {
@@ -41,6 +41,9 @@ function fakes(tasks) {
     addTask: rec("office", "addTask", (b) => ({ id: 9, ...b, status: "todo" })),
     startTask: rec("office", "startTask", {}),
     updateTask: rec("office", "updateTask", (id, p) => { const k = tasks.find((x) => x.id === id); if (k && p.status) k.status = p.status; return k; }),
+    proposals: rec("office", "proposals", (st) => props.filter((x) => !st || x.status === st)),
+    approveProposal: rec("office", "approveProposal", (id) => { const x = props.find((q) => q.id === id); x.status = "approved"; x.result = "mona"; return x; }),
+    rejectProposal: rec("office", "rejectProposal", (id) => { const x = props.find((q) => q.id === id); x.status = "rejected"; return x; }),
   };
   const tg = { send: rec("tg", "send", { message_id: 1 }), edit: rec("tg", "edit", {}), answer: rec("tg", "answer", {}) };
   return { calls, deps: { office, tg, chatId: "42", now: () => new Date(now) } };
@@ -128,6 +131,73 @@ const named = (list, name) => list.filter((c) => c[0] === name);
   // a task blocked by anything else still gets its card
   const other = [task(8, "omar", "blocked", "Other")];
   assert.equal(diffBoard(new Map([[8, "doing"]]), { tasks: other }, employees, quota, deps.state).length, 1);
+}
+// ---- HR proposals ----
+{
+  const { proposalCard, parseCallback } = await import(path.join(dist, "format.js"));
+  const { newProposalCards } = await import(path.join(dist, "bot.js"));
+  const team = [...employees, { id: "nour", name: "Nour" }];
+  const prop = (id, kind, extra) => ({ id, kind, by: "nour", reason: `reason ${id}`, status: "pending", created: now, ...extra });
+  const hire = prop(3, "hire", { hire: { name: "Mona", role: "كاتبة", department: "المحتوى", prompt: "x".repeat(600), permissionMode: "default" } });
+  const edit = prop(4, "edit", { target: "omar", prompt: "New instructions." });
+  const retire = prop(5, "retire", { target: "sara" });
+  for (const p of [hire, edit, retire]) {
+    const c = proposalCard(p, team);
+    assert.deepEqual(c.buttons.map((b) => b.data), [`ha:${p.id}`, `hx:${p.id}`], "two buttons");
+    assert.ok(c.text.includes(`reason ${p.id}`) && c.text.includes("Nour"), "HR's reason, from whom");
+  }
+  const hc = proposalCard(hire, team).text;
+  assert.ok(hc.includes("Mona") && hc.includes("كاتبة") && hc.includes("المحتوى"));
+  assert.ok(hc.includes("x".repeat(400)) && !hc.includes("x".repeat(401)), "the first 400 characters of the prompt");
+  assert.ok(proposalCard(edit, team).text.includes("Omar") && proposalCard(retire, team).text.includes("Sara"));
+  assert.deepEqual(parseCallback("ha:3"), { act: "ha", id: 3 });
+  assert.deepEqual(parseCallback("hx:12"), { act: "hx", id: 12 });
+
+  // approve a pending one: the office applies it, the card is edited to the result
+  {
+    const props = [structuredClone(hire)];
+    const { calls, deps } = fakes([], props);
+    await handleUpdate(cb("ha:3"), deps);
+    assert.deepEqual(named(calls.office, "approveProposal").map((c) => c[1]), [3]);
+    const ed = named(calls.tg, "edit");
+    assert.equal(ed.length, 1);
+    assert.ok(ed[0][2].includes("Mona"), "the card says what happened");
+    // Review Focus 3: pressed again -> already decided, no second call
+    await handleUpdate(cb("ha:3"), deps);
+    assert.equal(named(calls.office, "approveProposal").length, 1);
+    assert.equal(named(calls.tg, "answer").at(-1)[2], ALREADY_CLOSED);
+  }
+  // reject
+  {
+    const props = [structuredClone(retire)];
+    const { calls, deps } = fakes([], props);
+    await handleUpdate(cb("hx:5"), deps);
+    assert.deepEqual(named(calls.office, "rejectProposal").map((c) => c[1]), [5]);
+    assert.equal(props[0].status, "rejected");
+    assert.equal(named(calls.tg, "edit").length, 1);
+  }
+  // an approve the office refuses (the cap was reached meanwhile): the card says why
+  {
+    const { calls, deps } = fakes([], [structuredClone(hire)]);
+    deps.office.approveProposal = () => Promise.reject(new Error('409 Conflict: {"error":"The team is at its cap of 12 employees."}'));
+    await handleUpdate(cb("ha:3"), deps);
+    assert.ok(named(calls.tg, "edit")[0][2].includes("cap of 12"));
+  }
+  // another chat -> nothing
+  {
+    const { calls, deps } = fakes([], [structuredClone(hire)]);
+    await handleUpdate(cb("ha:3", 999), deps);
+    assert.equal(calls.office.length + calls.tg.length, 0);
+  }
+  // the watcher: one card per newly pending proposal
+  {
+    const seen = new Set();
+    assert.equal(newProposalCards(seen, [hire, edit], team).length, 2);
+    assert.equal(newProposalCards(seen, [hire, edit], team).length, 0, "not twice");
+    const cards = newProposalCards(seen, [hire, edit, retire], team);
+    assert.equal(cards.length, 1);
+    assert.deepEqual(cards[0].buttons.map((b) => b.data), ["ha:5", "hx:5"]);
+  }
 }
 // report times: "9:00" is 09:00
 assert.equal(normHHMM("9:00"), "09:00");

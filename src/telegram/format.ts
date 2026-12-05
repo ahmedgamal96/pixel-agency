@@ -1,5 +1,6 @@
 import type { Task } from "../server/board.js";
 import type { Quota, Window } from "../server/quota.js";
+import type { Proposal } from "../server/hr.js";
 
 // What the bot says. Pure: boards, quotas and clocks come in, text and button payloads go out. The bot has one reader
 // (Ahmed), so the Arabic texts live here instead of in locales/.
@@ -81,7 +82,21 @@ export function problemCard(task: Task | null, quota: Quota): string {
   return `⚠️ مهمة #${task.id} «${task.title}» واقفة.${note ? `\n${note}` : ""}${task.limitWaitUntil ? `\nهتبدأ تاني لوحدها الساعة ${hhmm(task.limitWaitUntil)}.` : ""}`;
 }
 
-export const parseCallback = (data: string): { act: "ap" | "rj" | "sb"; id: number } | null => {
-  const m = /^(ap|rj|sb):(\d+)$/.exec(data ?? "");
-  return m ? { act: m[1] as "ap" | "rj" | "sb", id: Number(m[2]) } : null;
+export type CallbackAct = "ap" | "rj" | "sb" | "ha" | "hx";
+// ap / rj / sb: a task in review (approve, reject, send back); ha / hx: an HR proposal (approve, reject)
+export const parseCallback = (data: string): { act: CallbackAct; id: number } | null => {
+  const m = /^(ap|rj|sb|ha|hx):(\d+)$/.exec(data ?? "");
+  return m ? { act: m[1] as CallbackAct, id: Number(m[2]) } : null;
 };
+
+// An HR proposal for Ahmed: what, for whom, HR's reason, and for a hire the start of the instructions.
+export function proposalCard(p: Proposal, names: Member[]): { text: string; buttons: Button[] } {
+  const who = nameOf(names, p.by), target = nameOf(names, p.target ?? "");
+  const head = p.kind === "hire" ? "تعيين موظف جديد" : p.kind === "edit" ? `تعديل تعليمات ${target}` : `إنهاء خدمة ${target}`;
+  const lines = [`🧑‍💼 اقتراح HR #${p.id} من ${who}: ${head}`];
+  if (p.kind === "hire" && p.hire) lines.push(`الاسم: ${p.hire.name}`, `الوظيفة: ${p.hire.role} — القسم: ${p.hire.department}`);
+  lines.push("", `السبب: ${p.reason}`);
+  const prompt = p.kind === "hire" ? p.hire?.prompt : p.kind === "edit" ? p.prompt : undefined;
+  if (prompt) lines.push("", `التعليمات${p.kind === "edit" ? " الجديدة" : ""}: ${prompt.slice(0, 400)}${prompt.length > 400 ? "…" : ""}`);
+  return { text: lines.join("\n"), buttons: [{ text: "✅ موافق", data: `ha:${p.id}` }, { text: "❌ رفض", data: `hx:${p.id}` }] };
+}

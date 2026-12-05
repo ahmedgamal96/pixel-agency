@@ -1,6 +1,7 @@
 import type { Task } from "../server/board.js";
 import type { Quota } from "../server/quota.js";
 import type { Button, Member } from "./format.js";
+import type { Proposal } from "../server/hr.js";
 
 // Thin clients: the office's local REST API and the Telegram Bot HTTP API, both through the built-in fetch.
 
@@ -11,6 +12,9 @@ export interface OfficeClient {
   addTask(b: { owner: string; title: string; review: boolean }): Promise<Task>;
   startTask(id: number): Promise<unknown>;
   updateTask(id: number, patch: { status?: string; note?: string }): Promise<unknown>;
+  proposals(status?: Proposal["status"]): Promise<Proposal[]>;
+  approveProposal(id: number): Promise<Proposal>;
+  rejectProposal(id: number, note?: string): Promise<Proposal>;
 }
 
 export interface TelegramClient {
@@ -37,6 +41,9 @@ export function officeClient(base: string, office?: string): OfficeClient {
     addTask: (b) => send("POST", "/board/tasks", b),
     startTask: (tid) => send("POST", `/board/tasks/${tid}/start`),
     updateTask: (tid, patch) => send("PUT", `/board/tasks/${tid}`, patch),
+    proposals: (status) => send("GET", `/hr/proposals${status ? `?status=${encodeURIComponent(status)}` : ""}`),
+    approveProposal: (pid) => send("POST", `/hr/proposals/${pid}/approve`, {}),
+    rejectProposal: (pid, note) => send("POST", `/hr/proposals/${pid}/reject`, note ? { note } : {}),
   };
 }
 

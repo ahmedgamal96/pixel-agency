@@ -5,7 +5,8 @@ import { pathToFileURL } from "node:url";
 import type { Task } from "../server/board.js";
 import type { Quota } from "../server/quota.js";
 import { officeClient, telegramClient, type OfficeClient, type TelegramClient } from "./api.js";
-import { type Button, ALREADY_CLOSED, APPROVED, REJECTED, eveningReport, morningReport, parseCallback, problemCard, reviewCard } from "./format.js";
+import type { Proposal } from "../server/hr.js";
+import { type Button, type Member, ALREADY_CLOSED, APPROVED, REJECTED, eveningReport, morningReport, parseCallback, problemCard, proposalCard, reviewCard } from "./format.js";
 
 // The Telegram bot: Ahmed follows the office and approves work from his phone. A separate process that talks to the office
 // only through its local REST API. It answers one chat (TELEGRAM_CHAT_ID); everything else is ignored without a word.
@@ -77,6 +78,7 @@ export async function handleUpdate(update: Update, deps: Deps): Promise<void> {
 async function onButton(cq: any, deps: Deps, state: NonNullable<Deps["state"]>) {
   const p = parseCallback(String(cq.data ?? ""));
   if (!p) { await deps.tg.answer(cq.id); return; }
+  if (p.act === "ha" || p.act === "hx") return onProposalButton(cq, p.act, p.id, deps);
   const k = (await deps.office.board()).tasks.find((x) => x.id === p.id);
   if (!k || k.status !== "review") { await deps.tg.answer(cq.id, ALREADY_CLOSED); return; } // Review Focus 5
   const msgId = Number(cq.message?.message_id);
@@ -94,6 +96,38 @@ async function onButton(cq: any, deps: Deps, state: NonNullable<Deps["state"]>) 
     await deps.tg.answer(cq.id);
     await deps.tg.send(`✏️ ابعت التعديل المطلوب على #${k.id} «${k.title}» في رسالة.`);
   }
+}
+
+// An HR proposal: the office applies it (or refuses: the cap, an employee who left); the card is edited to what happened.
+async function onProposalButton(cq: any, act: "ha" | "hx", id: number, deps: Deps) {
+  const p = (await deps.office.proposals()).find((x) => x.id === id);
+  if (!p || p.status !== "pending") { await deps.tg.answer(cq.id, ALREADY_CLOSED); return; } // Review Focus 3
+  const msgId = Number(cq.message?.message_id);
+  const what = p.hire ? `${p.hire.name} (${p.hire.role})` : p.target ?? "";
+  try {
+    if (act === "ha") await deps.office.approveProposal(id);
+    else await deps.office.rejectProposal(id);
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    const reason = /"error"\s*:\s*"([^"]+)"/.exec(raw)?.[1] ?? raw;
+    await deps.tg.answer(cq.id);
+    if (msgId) await deps.tg.edit(msgId, `⚠️ اقتراح #${id} (${what}) متنفذش: ${reason}`);
+    return;
+  }
+  await deps.tg.answer(cq.id);
+  if (msgId) await deps.tg.edit(msgId, `${act === "ha" ? APPROVED : REJECTED}: اقتراح HR #${id} — ${what}`);
+}
+
+// Cards for HR proposals the bot has not shown yet (`seen` is updated). Pending ones found on start-up are shown too:
+// they still wait for a decision.
+export function newProposalCards(seen: Set<number>, pending: Proposal[], employees: Member[]): Array<{ text: string; buttons: Button[] }> {
+  const out: Array<{ text: string; buttons: Button[] }> = [];
+  for (const p of pending) {
+    if (p.status !== "pending" || seen.has(p.id)) continue;
+    seen.add(p.id);
+    out.push(proposalCard(p, employees));
+  }
+  return out;
 }
 
 // What the watcher sends for a board that changed since `prev`: an approval card for each task newly in review, a problem card
@@ -134,6 +168,7 @@ async function main() {
   const sent = { morning: hhmmOf(start) >= morning ? dayOf(start) : "", evening: hhmmOf(start) >= evening ? dayOf(start) : "" };
   let lastEvening = Date.now() - 24 * 3600e3;
   let snapshot: Map<number, string> | undefined;
+  const seenProposals = new Set<number>();
 
   const watch = async () => {
     for (;;) {
@@ -142,6 +177,7 @@ async function main() {
         const prev = snapshot;
         snapshot = new Map(board.tasks.map((k: Task) => [k.id, k.status]));
         if (prev) for (const c of diffBoard(prev, board, employees, quota, deps.state!)) await tg.send(c.text, c.buttons);
+        for (const c of newProposalCards(seenProposals, await office.proposals("pending"), employees)) await tg.send(c.text, c.buttons);
         if (hhmmOf(now) >= morning && sent.morning !== dayOf(now)) { sent.morning = dayOf(now); await tg.send(morningReport(board, quota, employees)); }
         if (hhmmOf(now) >= evening && sent.evening !== dayOf(now)) { sent.evening = dayOf(now); await tg.send(eveningReport(board, quota, employees, lastEvening)); lastEvening = now.getTime(); }
       } catch (err) { console.error("[bot] office check:", err instanceof Error ? err.message : err); }
