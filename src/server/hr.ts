@@ -49,6 +49,7 @@ export function validateProposal(p: unknown, ctx: { employeeIds: string[]; headc
     const h = (x.hire ?? {}) as Record<string, unknown>;
     const spec = { name: str(h.name, 60), role: str(h.role, 80), department: str(h.department, 40), prompt: str(h.prompt, 8000) };
     for (const [k, v] of Object.entries(spec)) if (!v) return { ok: false, error: `hire.${k} is required` };
+    for (const k of ["name", "role", "department", "model", "fallbackModel"]) if (typeof h[k] === "string" && /[\r\n\u2028\u2029]/.test(h[k] as string)) return { ok: false, error: `hire.${k} must be one line` };
     const mode = h.permissionMode === undefined || h.permissionMode === "" ? "default" : h.permissionMode;
     if (!PERMS.includes(mode as (typeof PERMS)[number])) return { ok: false, error: `permissionMode must be one of ${PERMS.join(", ")}` };
     const pendingHires = ctx.pending.filter((q) => q.status === "pending" && q.kind === "hire");

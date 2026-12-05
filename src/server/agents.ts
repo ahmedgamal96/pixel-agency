@@ -180,8 +180,10 @@ export function writeAgentFile(cfg: EmployeeConfig) {
   if (cfg.autoRefresh) lines.push(`autoRefresh: true`);
   if (cfg.chrome) lines.push(`chrome: true`);
   if ((cfg.baseCwd ?? cfg.cwd) !== getOffice(cfg.officeId).cwd) lines.push(`cwd: ${cfg.baseCwd ?? cfg.cwd}`);
-  lines.push(`look: ${JSON.stringify(cfg.look)}`, "---", cfg.systemPrompt.trim(), "");
-  writeWhole(cfg.agentFile, lines.join("\n"));
+  lines.push(`look: ${JSON.stringify(cfg.look)}`);
+  // one value, one line: a line break inside a value would add a frontmatter field of its own (permissionMode, integrations…)
+  const head = lines.map((l) => l.replace(/[\r\n\u2028\u2029]+/g, " "));
+  writeWhole(cfg.agentFile, [...head, "---", cfg.systemPrompt.trim(), ""].join("\n"));
 }
 
 // Creates <employeesDir>/<id>/ with agent.md, memory and skills/ for a newly hired employee.

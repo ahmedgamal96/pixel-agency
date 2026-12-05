@@ -1379,7 +1379,7 @@ for (const verdict of ["approve", "reject"] as const) r.post(`/hr/proposals/:id/
   if (verdict === "approve") {
     if (p.kind === "hire" && p.hire) {
       const h = p.hire; // HireSpec fields only: no integrations, no Chrome, never manager or HR
-      p.result = hireEmployee(o, { name: h.name, role: h.role, prompt: h.prompt, department: h.department, model: pickModel(h.model), fallbackModel: h.fallbackModel, permissionMode: h.permissionMode }, "user").cfg.id;
+      p.result = hireEmployee(o, { name: h.name, role: h.role, prompt: h.prompt, department: h.department, model: pickModel(h.model), fallbackModel: pickModel(h.fallbackModel), permissionMode: h.permissionMode }, "user").cfg.id;
     } else if (p.kind === "edit" && target) { await editEmployee(o, target, { prompt: p.prompt }, "user"); p.result = target.cfg.id; }
     else if (p.kind === "retire" && target) p.result = (await fireEmployee(o, target, "user")).archived ?? target.cfg.id;
     saveHr(o, { ...loadHr(o), proposals: loadHr(o).proposals.map((x) => (x.id === p.id ? p : x)) });
