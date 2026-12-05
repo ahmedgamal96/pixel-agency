@@ -10,6 +10,7 @@ import type { Proposal, teamStats } from "./org.js";
 import type { Capability } from "./capabilities.js";
 import type { Action } from "./approvals.js";
 import { lastCustomerId, windowOpen, type Thread } from "./inbox.js";
+import type { InsightsReport } from "./meta.js";
 
 export interface Colleagues {
   list(): Employee[];
@@ -35,13 +36,14 @@ export interface Colleagues {
   request(self: Employee, r: RequestIn): { ok: true; id: number } | { ok: false; error: string };
   myRequests(self: Employee, status?: Action["status"]): Action[];
   inbox(): Thread[];
+  insights(days: number): Promise<InsightsReport>;
 }
 
 export interface RequestIn { capability: string; kind: string; summary: string; preview: { text: string; images: string[] }; payload: unknown; at?: number }
 
 export type Proposed = { ok: true; ids: number[]; group?: number } | { ok: false; error: string };
 
-export const OFFICE_TOOLS = ["remember", "propose_idea", "list_ideas", "promote_idea", "review_idea", "edit_idea", "list_colleagues", "message_colleague", "raise_hand", "share_note", "read_notes", "edit_note", "delete_note", "list_tasks", "update_task", "assign_task", "start_task", "colleague_activity", "read_goal", "list_capabilities", "team_stats", "propose_team", "propose_hire", "propose_change", "propose_retire", "propose_manager", "list_proposals", "request_approval", "list_my_requests", "meta_publish", "meta_threads", "meta_reply"].map((n) => `mcp__office__${n}`);
+export const OFFICE_TOOLS = ["remember", "propose_idea", "list_ideas", "promote_idea", "review_idea", "edit_idea", "list_colleagues", "message_colleague", "raise_hand", "share_note", "read_notes", "edit_note", "delete_note", "list_tasks", "update_task", "assign_task", "start_task", "colleague_activity", "read_goal", "list_capabilities", "team_stats", "propose_team", "propose_hire", "propose_change", "propose_retire", "propose_manager", "list_proposals", "request_approval", "list_my_requests", "meta_publish", "meta_threads", "meta_reply", "meta_insights"].map((n) => `mcp__office__${n}`);
 
 const text = (s: string, isError = false) => ({ content: [{ type: "text" as const, text: s }], ...(isError ? { isError: true } : {}) });
 
@@ -149,6 +151,12 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
         }));
       }),
     ] : []),
+    ...(holds("meta.insights") ? [tool("meta_insights", t("server.meta.insightsDesc"), { days: z.number().optional().describe(t("server.meta.daysDesc")) }, async ({ days }) => {
+      let r: InsightsReport;
+      try { r = await colleagues.insights(Math.min(30, Math.max(1, Math.round(days ?? 7)))); } catch (err) { return text((err as Error).message, true); }
+      const lines = r.posts.map((p) => `${p.date} [${p.platforms.join("+")}] "${p.caption}" — reach ${p.reach}, engagement ${p.engagement}, rate ${p.rate}%`);
+      return text([t("server.meta.insightsHead", { days: r.days }), ...(lines.length ? lines : [t("server.meta.noPosts")]), t("server.meta.followers", { facebook: r.followers.facebook, instagram: r.followers.instagram ?? "-" })].join("\n"));
+    })] : []),
   ];
   return [
       ...testTools,

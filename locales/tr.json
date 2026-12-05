@@ -369,6 +369,11 @@
       "rule": "Durum sorulduğunda bu özete ve panoya güven, oturum başındaki bilgiye değil. Doğrulayamıyorsan tahmin etme, doğrulayamadığını söyle."
     },
     "meta": {
+      "insightsDesc": "The numbers of the posts the office published (reach, engagement = reactions/likes + comments + shares + saves, rate) and the followers now. Read only; cached for an hour.",
+      "daysDesc": "How many days back (default 7, at most 30).",
+      "insightsHead": "Posts of the last {days} days:",
+      "noPosts": "(no posts published by the office in this window)",
+      "followers": "Followers now: Facebook {facebook}, Instagram {instagram}",
       "inboxTask": "New messages ({n})",
       "inboxTaskDetail": "Customers wrote on Facebook / Instagram. Read them with meta_threads and answer each with meta_reply (every answer waits for Ahmed's approval). DMs can be answered only within 24 hours of the customer's last message. Mark this task done when all are answered or handed on.",
       "threadsDesc": "The conversations and comments customers wrote (last 10 messages each, and how long is left to answer a DM).",

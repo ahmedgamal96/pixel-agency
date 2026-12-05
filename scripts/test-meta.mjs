@@ -163,4 +163,51 @@ function graphFor({ igFails = false, pollsBeforeFinished = 2 } = {}) {
 }
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log("meta publish ok");
+
+// ---- insights ----
+{
+  const g = fakeGraph({
+    "/111_1/insights": () => ({ data: [
+      { name: "post_impressions_unique", values: [{ value: 100 }] }, { name: "post_impressions", values: [{ value: 150 }] },
+      { name: "post_reactions_by_type_total", values: [{ value: { like: 7, love: 3 } }] }] }),
+    "/111_1": () => ({ id: "111_1", comments: { summary: { total_count: 4 } }, shares: { count: 1 } }),
+    "/ig1/insights": () => ({ data: ["reach", "views", "likes", "comments", "shares", "saved"].map((name, i) => ({ name, values: [{ value: [200, 300, 20, 5, 2, 3][i] }] })) }),
+    "/111_2/insights": () => ({ data: [{ name: "post_impressions_unique", values: [{ value: 0 }] }, { name: "post_reactions_by_type_total", values: [{ value: {} }] }] }),
+    "/111_2": () => ({ id: "111_2" }),
+    "/111": () => ({ followers_count: 1200, fan_count: 1150 }),
+    "/222": () => ({ followers_count: 3400 }),
+  });
+  const c = meta.metaClient(cfg, g.f, noSleep);
+  const one = await c.postInsights({ facebookId: "111_1", instagramId: "ig1" });
+  assert.deepEqual(one.facebook, { reach: 100, impressions: 150, reactions: 10, comments: 4, shares: 1 });
+  assert.deepEqual(one.instagram, { reach: 200, views: 300, likes: 20, comments: 5, shares: 2, saved: 3 });
+  assert.deepEqual(await c.accountCounts(), { facebook: 1200, instagram: 3400 });
+  const cache = new Map();
+  const posts = [
+    { action: 1, at: new Date(2026, 11, 1).getTime(), caption: "A".repeat(120), facebookId: "111_1", instagramId: "ig1" },
+    { action: 2, at: new Date(2026, 11, 3).getTime(), caption: "Zero reach", facebookId: "111_2" },
+  ];
+  const T0 = new Date(2026, 11, 5).getTime();
+  const r = await meta.insightsReport(c, posts, 7, T0, cache);
+  const p1 = r.posts.find((x) => x.action === 1), p2 = r.posts.find((x) => x.action === 2);
+  assert.equal(p1.caption.length, 80);
+  assert.deepEqual(p1.platforms, ["facebook", "instagram"]);
+  assert.equal(p1.reach, 300);
+  assert.equal(p1.engagement, 10 + 4 + 1 + 20 + 5 + 2 + 3);
+  assert.equal(p1.rate, Math.round((45 / 300) * 1000) / 10);
+  assert.equal(p2.rate, 0, "zero reach → rate 0");
+  assert.deepEqual(r.followers, { facebook: 1200, instagram: 3400 });
+  const n = g.calls.length;
+  await meta.insightsReport(c, posts, 7, T0 + 30 * 60e3, cache);
+  assert.equal(g.calls.length, n, "cached for an hour");
+  await meta.insightsReport(c, posts, 7, T0 + 61 * 60e3, cache);
+  assert.ok(g.calls.length > n, "fetched again after an hour");
+}
+{
+  const { metaCapabilities } = await import(path.join(dist, "capabilities.js"));
+  const ins = metaCapabilities(true).find((c) => c.id === "meta.insights");
+  assert.equal(ins.title, "أرقام أداء فيسبوك وإنستجرام");
+  assert.equal(ins.external, false, "read only: no approval");
+}
+console.log("meta insights ok");
 console.log("meta ok");

@@ -19,7 +19,7 @@ import { teamStats, validateProposal, type Proposal, type ScheduleSpec, type Cha
 import { listCapabilities, applyCapabilities, metaCapabilities } from "./capabilities.js";
 import { officeToolDefs, type RequestIn } from "./office-tools.js";
 import { decide, due as dueActions, start as startAction, finish as finishAction, recover, MAX_TRIES, type Action } from "./approvals.js";
-import { loadMetaConfig, metaClient, runPublish, strip as stripToken, type PublishPayload, type Published } from "./meta.js";
+import { loadMetaConfig, metaClient, runPublish, insightsReport, strip as stripToken, type PublishPayload, type Published, type PostRef, type InsightsReport } from "./meta.js";
 import { mergeFetched, windowOpen, lastCustomerId, type Thread } from "./inbox.js";
 import { initSkills, skillCatalog, viewOfSkill, skillById, previewSkill, installSkill, uninstallSkill, installedIds } from "./skills.js";
 import { CATEGORIES, initIntegrations, listIntegrations, saveIntegration, checkIntegration, removeIntegration, entryOf, startOAuth, finishOAuth, addCustom, gateway, setOwnClient } from "./integrations.js";
@@ -236,6 +236,7 @@ const colleaguesOf = (o: OfficeRt) => ({
   capabilities: () => capabilitiesNow(),
   request: (self: Employee, r: RequestIn) => request(o, self, r),
   inbox: () => loadInbox(o).threads,
+  insights: (days: number) => insightsOf(o, days),
   myRequests: (self: Employee, status?: Action["status"]) => loadActions(o).actions.filter((a) => a.by === self.cfg.id && (!status || a.status === status)),
   stats: (days: number) => teamStats(o.board.tasks, [...o.employees.values()].map((e) => ({ id: e.cfg.id, name: e.cfg.name, department: e.cfg.department, lastActivity: e.lastActivity })), Date.now(), days, isParkNote),
 });
@@ -397,6 +398,24 @@ function publishedPosts(o: OfficeRt, days = 30) {
     }
   }
   return out;
+}
+// meta_insights: the office's posts in the window, one entry per publish request; cached an hour per office.
+const insightsCache = new Map<string, Map<string, { at: number; report: InsightsReport }>>();
+async function insightsOf(o: OfficeRt, days: number): Promise<InsightsReport> {
+  const cfg = loadMetaConfig();
+  if (!cfg) throw new Error("meta.json is missing (docs/AGENCY.md §10)");
+  const since = Date.now() - days * 86400e3, posts: PostRef[] = [];
+  for (const a of loadActions(o).actions) {
+    if (a.kind !== "meta.publish" || !a.progress || (a.triedAt ?? a.created) < since) continue;
+    const fb = (a.progress.facebook as Published | undefined)?.id, ig = (a.progress.instagram as Published | undefined)?.id;
+    if (!fb && !ig) continue;
+    const c = (a.payload as PublishPayload).captions ?? {};
+    posts.push({ action: a.id, at: a.triedAt ?? a.created, caption: c.facebook ?? c.instagram ?? "", ...(fb ? { facebookId: fb } : {}), ...(ig ? { instagramId: ig } : {}) });
+  }
+  const cache = insightsCache.get(o.def.id) ?? new Map();
+  insightsCache.set(o.def.id, cache);
+  try { return await insightsReport(metaClient(cfg), posts, days, Date.now(), cache); }
+  catch (err) { throw new Error(stripToken(cfg, (err as Error).message)); }
 }
 async function checkInbox(o: OfficeRt) {
   const cfg = loadMetaConfig();

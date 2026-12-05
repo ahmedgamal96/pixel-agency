@@ -74,6 +74,8 @@ function graphHandler(st) {
         comments: { data: (c.replies ?? []).map((r) => ({ id: r.id, from: r.from, message: r.text, created_time: iso(r.at) })) },
         replies: { data: (c.replies ?? []).map((r) => ({ id: r.id, from: r.from, username: r.from.name, text: r.text, timestamp: iso(r.at) })) } })) }];
     }
+    if (method === "GET" && p === "/111") return [200, { followers_count: 1200 }];
+    if (method === "GET" && p === "/222") return [200, { followers_count: 3400 }];
     if (method === "POST" && p === "/111/messages") { st.sent.push({ kind: "dm", body }); return [200, { recipient_id: JSON.parse(body.recipient).id, message_id: `mid.${st.sent.length}` }]; }
     if (method === "POST" && (mm = /^\/([\w]+)\/(comments|replies)$/.exec(p))) { st.sent.push({ kind: mm[2], to: mm[1], body }); return [200, { id: `r${st.sent.length}` }]; }
     return [404, { error: { message: `no route ${method} ${p}` } }];
@@ -133,7 +135,7 @@ console.log("inbox graph ok");
   // a conversation whose last customer message is 25 hours old (picked up by the first fetch, which looks back 7 days)
   st.dms.instagram.push({ id: "t_2", customer: { id: "c2", name: "omar.ig" }, messages: [{ id: "i1", fromId: "c2", text: "OLD-QUESTION", at: Date.now() - 25 * 3600e3 }] });
   const off = await startOffice({
-    employees: { h: "capabilities: meta.inbox\n", z: "capabilities: meta.inbox\n", x: "" },
+    employees: { h: "capabilities: meta.inbox, meta.insights\n", z: "capabilities: meta.inbox\n", x: "" },
     files: { "meta.json": JSON.stringify({ pageId: "111", igUserId: "222", pageToken: TOKEN }) },
     env: { PIXEL_OFFICE_GRAPH_BASE: base, PIXEL_OFFICE_INBOX_MS: "300", PIXEL_OFFICE_TICK_MS: "300" },
   });
@@ -149,6 +151,12 @@ console.log("inbox graph ok");
     assert.match(tasks[0].title, /\(2\)/, "both new customer messages counted");
     await sleep(1200);
     assert.equal((await inboxTasks()).length, 1, "one task, not one per tick");
+    // meta_insights (read only, no request): the followers; nothing published yet
+    const ins = await call("h", "meta_insights", {});
+    assert.equal(ins.isError, false, ins.text);
+    assert.match(ins.text, /1200/);
+    assert.match(ins.text, /3400/);
+    assert.equal((await get("/actions")).length, 0, "no request for reading numbers");
     // the holder reads the thread and asks to reply
     const threads = (await call("h", "meta_threads", {})).text;
     assert.match(threads, /Price of the course\?/);

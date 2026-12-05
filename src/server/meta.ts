@@ -153,6 +153,33 @@ export function metaClient(cfg: MetaConfig, f: Fetch = fetch, sleep: (ms: number
       return { id, url: link };
     },
 
+    // ---- numbers ----
+    async postInsights(ids: { facebookId?: string; instagramId?: string }) {
+      const val = (data: any[] | undefined, name: string) => { const x = (data ?? []).find((d) => d.name === name); const v = x?.values?.[0]?.value ?? x?.total_value?.value; return v; };
+      const num = (v: unknown) => (typeof v === "number" ? v : 0);
+      const out: { facebook?: { reach: number; impressions: number; reactions: number; comments: number; shares: number }; instagram?: { reach: number; views: number; likes: number; comments: number; shares: number; saved: number } } = {};
+      if (ids.facebookId) {
+        const ins = await g<{ data?: any[] }>("GET", `/${ids.facebookId}/insights`, { metric: "post_impressions_unique,post_impressions,post_reactions_by_type_total" });
+        const post = await g<any>("GET", `/${ids.facebookId}`, { fields: "comments.summary(true).limit(0),shares" });
+        const reactions = val(ins.data, "post_reactions_by_type_total");
+        out.facebook = {
+          reach: num(val(ins.data, "post_impressions_unique")), impressions: num(val(ins.data, "post_impressions")),
+          reactions: reactions && typeof reactions === "object" ? Object.values(reactions as Record<string, unknown>).reduce<number>((a, b) => a + num(b), 0) : 0,
+          comments: num(post?.comments?.summary?.total_count), shares: num(post?.shares?.count),
+        };
+      }
+      if (ids.instagramId) {
+        const ins = await g<{ data?: any[] }>("GET", `/${ids.instagramId}/insights`, { metric: "reach,views,likes,comments,shares,saved" });
+        out.instagram = { reach: num(val(ins.data, "reach")), views: num(val(ins.data, "views")), likes: num(val(ins.data, "likes")), comments: num(val(ins.data, "comments")), shares: num(val(ins.data, "shares")), saved: num(val(ins.data, "saved")) };
+      }
+      return out;
+    },
+    async accountCounts(): Promise<{ facebook: number; instagram?: number }> {
+      const page = await g<{ followers_count?: number; fan_count?: number }>("GET", `/${cfg.pageId}`, { fields: "followers_count,fan_count" });
+      const ig = cfg.igUserId ? await g<{ followers_count?: number }>("GET", `/${cfg.igUserId}`, { fields: "followers_count" }) : undefined;
+      return { facebook: page.followers_count ?? page.fan_count ?? 0, ...(ig ? { instagram: ig.followers_count ?? 0 } : {}) };
+    },
+
     // ---- the inbox ----
     // Messenger and Instagram conversations with messages since `since` (the last 10 of each).
     async fetchDMs(since: number): Promise<Fetched[]> {
@@ -223,4 +250,29 @@ export async function runPublish(client: MetaClient, p: PublishPayload, images: 
   }
   const links = p.platforms.map((x) => done[x]?.url).filter((x): x is string => !!x);
   return { text: p.platforms.map((x) => `${x === "facebook" ? "Facebook" : "Instagram"}: ${done[x]?.url ?? "-"}`).join("\n"), links };
+}
+
+// meta_insights: each post the office published in the window (one line per request, Facebook and Instagram together), and the
+// followers now. Reach and engagement add up both platforms; engagement = reactions/likes + comments + shares + saves; rate in %.
+export interface PostRef { action: number; at: number; caption: string; facebookId?: string; instagramId?: string }
+export interface InsightsReport { days: number; posts: Array<{ action: number; date: string; platforms: string[]; caption: string; reach: number; engagement: number; rate: number }>; followers: { facebook: number; instagram?: number } }
+const CACHE_MS = 3600e3;
+export async function insightsReport(client: MetaClient, posts: PostRef[], days: number, now: number, cache: Map<string, { at: number; report: InsightsReport }>): Promise<InsightsReport> {
+  const key = `${days}:${posts.map((p) => p.action).join(",")}`;
+  const hit = cache.get(key);
+  if (hit && now - hit.at < CACHE_MS) return hit.report;
+  const rows: InsightsReport["posts"] = [];
+  for (const p of posts) {
+    const r = await client.postInsights({ facebookId: p.facebookId, instagramId: p.instagramId });
+    const reach = (r.facebook?.reach ?? 0) + (r.instagram?.reach ?? 0);
+    const engagement = (r.facebook ? r.facebook.reactions + r.facebook.comments + r.facebook.shares : 0)
+      + (r.instagram ? r.instagram.likes + r.instagram.comments + r.instagram.shares + r.instagram.saved : 0);
+    const d = new Date(p.at);
+    rows.push({ action: p.action, date: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`,
+      platforms: [p.facebookId ? "facebook" : "", p.instagramId ? "instagram" : ""].filter(Boolean), caption: p.caption.replace(/\s+/g, " ").slice(0, 80),
+      reach, engagement, rate: reach ? Math.round((engagement / reach) * 1000) / 10 : 0 });
+  }
+  const report = { days, posts: rows, followers: await client.accountCounts() };
+  cache.set(key, { at: now, report });
+  return report;
 }

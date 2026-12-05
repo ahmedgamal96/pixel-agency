@@ -41,5 +41,6 @@ export function metaCapabilities(ready: boolean): Capability[] {
   return [
     { id: "meta.publish", title: "النشر على فيسبوك وإنستجرام", description: "Publish posts (text, one image or a carousel) to the Facebook Page and Instagram, now or at a set time, each one after Ahmed approves it.", external: true, available: ready, ...why },
     { id: "meta.inbox", title: "الرسايل والكومنتات على فيسبوك وإنستجرام", description: "Read Messenger and Instagram DMs and the comments on the office's posts, and answer them, each answer after Ahmed approves it. Give it to one employee: that one gets a task when customers write.", external: true, available: ready, ...why },
+    { id: "meta.insights", title: "أرقام أداء فيسبوك وإنستجرام", description: "Read the reach and engagement of the posts the office published, and the followers. Read only: no approval needed.", external: false, available: ready, ...why },
   ];
 }
