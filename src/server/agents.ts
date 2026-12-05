@@ -118,12 +118,17 @@ export function loadEmployee(dir: string, index: number, office: OfficeDef): Emp
     pluginDir: dir,
     look: parseJsonMaybe<Record<string, unknown>>(meta.look) ?? defaultLook(id, color),
     model: meta.model,
+    fallbackModel: meta.fallbackModel,
     allowedTools: tools,
     permissionMode: meta.permissionMode as EmployeeConfig["permissionMode"],
     refreshHours: meta.refreshHours !== undefined ? Number(meta.refreshHours) : settings.refreshHours,
     effort: meta.effort as EmployeeConfig["effort"],
     hired: meta.hired ?? fs.statSync(dir).birthtime.toISOString().slice(0, 10),
     manager: meta.manager === "true",
+    department: meta.department?.trim() || undefined,
+    founder: meta.founder === "true" || meta.hr === "true" || undefined, // hr: the Phase 2 name of the founder
+    founderFromHr: meta.founder !== "true" && meta.hr === "true" || undefined,
+    capabilities: meta.capabilities ? meta.capabilities.split(",").map((x) => x.trim()).filter(Boolean) : undefined,
     worktree, baseCwd,
     connectorsOff: meta.connectorsOff ? meta.connectorsOff.split(",").map((x) => x.trim()).filter(Boolean) : undefined,
     integrations: meta.integrations ? meta.integrations.split(",").map((x) => x.trim()).filter(Boolean) : undefined,
@@ -163,9 +168,13 @@ export function writeAgentFile(cfg: EmployeeConfig) {
   const lines = ["---", `name: ${cfg.name}`, `role: ${cfg.role}`, `color: ${cfg.color}`];
   if (cfg.hired) lines.push(`hired: ${cfg.hired}`);
   if (cfg.model) lines.push(`model: ${cfg.model}`);
+  if (cfg.fallbackModel) lines.push(`fallbackModel: ${cfg.fallbackModel}`);
   if (cfg.effort) lines.push(`effort: ${cfg.effort}`);
   if (cfg.permissionMode && cfg.permissionMode !== "default") lines.push(`permissionMode: ${cfg.permissionMode}`);
   if (cfg.manager) lines.push(`manager: true`);
+  if (cfg.department) lines.push(`department: ${cfg.department}`);
+  if (cfg.founder) lines.push(`founder: true`);
+  if (cfg.capabilities?.length) lines.push(`capabilities: ${cfg.capabilities.join(", ")}`);
   if (cfg.worktree) lines.push(`worktree: true`);
   if (cfg.allowedTools?.length) lines.push(`tools: ${cfg.allowedTools.join(", ")}`);
   if (cfg.connectorsOff?.length) lines.push(`connectorsOff: ${cfg.connectorsOff.join(", ")}`);
@@ -174,12 +183,14 @@ export function writeAgentFile(cfg: EmployeeConfig) {
   if (cfg.autoRefresh) lines.push(`autoRefresh: true`);
   if (cfg.chrome) lines.push(`chrome: true`);
   if ((cfg.baseCwd ?? cfg.cwd) !== getOffice(cfg.officeId).cwd) lines.push(`cwd: ${cfg.baseCwd ?? cfg.cwd}`);
-  lines.push(`look: ${JSON.stringify(cfg.look)}`, "---", cfg.systemPrompt.trim(), "");
-  writeWhole(cfg.agentFile, lines.join("\n"));
+  lines.push(`look: ${JSON.stringify(cfg.look)}`);
+  // one value, one line: a line break inside a value would add a frontmatter field of its own (permissionMode, integrations…)
+  const head = lines.map((l) => l.replace(/[\r\n\u2028\u2029]+/g, " "));
+  writeWhole(cfg.agentFile, [...head, "---", cfg.systemPrompt.trim(), ""].join("\n"));
 }
 
 // Creates <employeesDir>/<id>/ with agent.md, memory and skills/ for a newly hired employee.
-export function createEmployeeDir(office: OfficeDef, input: { name: string; role: string; prompt: string; color: string; look: Record<string, unknown>; model?: string; effort?: EmployeeConfig["effort"]; permissionMode?: EmployeeConfig["permissionMode"]; cwd?: string }): string {
+export function createEmployeeDir(office: OfficeDef, input: { name: string; role: string; prompt: string; color: string; look: Record<string, unknown>; model?: string; fallbackModel?: string; department?: string; effort?: EmployeeConfig["effort"]; permissionMode?: EmployeeConfig["permissionMode"]; cwd?: string }): string {
   const { memoryFile, refreshHours } = getSettings();
   const { employeesDir } = office;
   const cwd = input.cwd ? expandHome(input.cwd) : office.cwd;
@@ -191,7 +202,7 @@ export function createEmployeeDir(office: OfficeDef, input: { name: string; role
   const cfg: EmployeeConfig = {
     id, name: input.name, role: input.role, color: input.color, look: input.look,
     systemPrompt: input.prompt, cwd, dir, agentFile: path.join(dir, "agent.md"), officeId: office.id,
-    model: input.model, effort: input.effort, permissionMode: input.permissionMode,
+    model: input.model, fallbackModel: input.fallbackModel, department: input.department, effort: input.effort, permissionMode: input.permissionMode,
     hired: new Date().toISOString().slice(0, 10), refreshHours,
   };
   writeAgentFile(cfg);

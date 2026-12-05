@@ -76,6 +76,7 @@ export function initProviders(root: Root, dataDir: string) {
   if (cfgOf("openrouter").models?.length) void openrouterCatalog().catch(() => {});
 }
 function cfgOf(id: ProviderId): ProviderCfg {
+  if (!R) return {}; // providers not set up (tests, tools): nothing configured
   const all = (readRawConfig(R).providers ?? {}) as Record<string, ProviderCfg>;
   return all[id] ?? {};
 }

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template: scripts/install-launchd.sh fills __LABEL__, __REPO__, __COMMAND__ and __LOGS__ and writes one copy per program
+     (…agency.office and …agency.bot) to ~/Library/LaunchAgents/. Starts at login; restarted after a crash, not after a clean stop. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>__LABEL__</string>
+  <key>WorkingDirectory</key><string>__REPO__</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>-lc</string>
+    <string>__COMMAND__</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key>
+  <dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string>__LOGS__/__NAME__.log</string>
+  <key>StandardErrorPath</key><string>__LOGS__/__NAME__.err.log</string>
+</dict>
+</plist>

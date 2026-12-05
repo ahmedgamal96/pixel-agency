@@ -9,19 +9,25 @@ import { Store } from "./store.js";
 import { Meeting } from "./meeting.js";
 import { Board, TASK_STATUSES, IDEA_STATUSES, type TaskStatus, type Task, type IdeaStatus, type Effort } from "./board.js";
 import { expandHome, ensureWorktree, loadEmployees, loadEmployee, listSkills, listProjectSkills, writeAgentFile, createEmployeeDir, archiveEmployeeDir, writeSkill, readSkill, deleteSkill, syncClaudeAgents } from "./agents.js";
-import { loadSettings, ensureProjectIgnores, configPath, readRawConfig, writeRawConfig, officeDefFromRaw, officeIdOf, absPath, displayPath, rootFromEnv, initRoot, PKG_ROOT, THEMES, type OfficeDef, type Theme } from "./config.js";
+import { loadSettings, ensureProjectIgnores, configPath, readRawConfig, writeRawConfig, officeDefFromRaw, officeIdOf, officeSecretFile, absPath, displayPath, rootFromEnv, initRoot, PKG_ROOT, THEMES, type OfficeDef, type Theme } from "./config.js";
 import { loadLocale, availableLocales, detectLocale, Translator } from "./i18n.js";
 import { initRuntime, t } from "./runtime.js";
 import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { officeToolDefs } from "./office-tools.js";
+import { teamStats, validateProposal, type Proposal, type ScheduleSpec, type Change } from "./org.js";
+import { listCapabilities, applyCapabilities, metaCapabilities } from "./capabilities.js";
+import { officeToolDefs, type RequestIn } from "./office-tools.js";
+import { decide, due as dueActions, start as startAction, finish as finishAction, recover, isMetaAction, unconfirmedDelivery, UNCONFIRMED_DELIVERY, MAX_TRIES, type Action } from "./approvals.js";
+import { officeMetaConfig, metaAccount, metaClient, runPublish, insightsReport, strip as stripToken, type MetaConfig, type PublishPayload, type Published, type PostRef, type InsightsReport } from "./meta.js";
+import { mergeFetched, windowOpen, lastCustomerId, type Thread } from "./inbox.js";
 import { initSkills, skillCatalog, viewOfSkill, skillById, previewSkill, installSkill, uninstallSkill, installedIds } from "./skills.js";
 import { CATEGORIES, initIntegrations, listIntegrations, saveIntegration, checkIntegration, removeIntegration, entryOf, startOAuth, finishOAuth, addCustom, gateway, setOwnClient } from "./integrations.js";
 import { CLAUDE_MODELS, PROVIDERS, activeModels, isActiveModel, initProviders, providersReady, providerStatuses, updateProvider, installProvider, loginProvider, refreshProvider, canInstall, canLogin, type ProviderId } from "./providers.js";
 import { createGuard, isLoopbackHost } from "./security.js";
 import { acquireLock } from "./lock.js";
-import { writeFileAtomicSync } from "./fsutil.js";
+import { writeFileAtomicSync, readJsonSafe, writeJsonAtomicSync } from "./fsutil.js";
+import { dueSchedules, parseWhen, type Schedule } from "./schedules.js";
 import { Ledger, dayKey, type Cap } from "./ledger.js";
 import { initPrices, pricesFile, customPrices, parsePrices, saveCustomPrices, DEFAULT_PRICES } from "./prices.js";
 import { EventLog, type OfficeEvent } from "./events.js";
@@ -223,7 +229,475 @@ const colleaguesOf = (o: OfficeRt) => ({
   countDiscovery: () => { const c = cycleOf(o); if (c.phase === "discovering") saveCycle(o, { ...c, tasks: c.tasks + 1 }); },
   mcpUrl: (self: Employee) => `http://127.0.0.1:${settings.port}/mcp/${mcpToken(self)}`,
   gatewayUrl: (self: Employee, id: string) => `http://127.0.0.1:${settings.port}/gw/${mcpToken(self)}/${id}`,
+  propose: (by: Employee, p: unknown) => propose(o, by, [p]),
+  proposeTeam: (by: Employee, items: unknown[]) => propose(o, by, items, true),
+  proposals: (status?: Proposal["status"]) => loadOrg(o).proposals.filter((x) => !status || x.status === status),
+  goal: () => readGoal(o),
+  capabilities: () => capabilitiesNow(o),
+  request: (self: Employee, r: RequestIn) => request(o, self, r),
+  inbox: () => loadInbox(o).threads,
+  insights: (days: number) => insightsOf(o, days),
+  myRequests: (self: Employee, status?: Action["status"]) => loadActions(o).actions.filter((a) => a.by === self.cfg.id && (!status || a.status === status)),
+  stats: (days: number) => teamStats(o.board.tasks, [...o.employees.values()].map((e) => ({ id: e.cfg.id, name: e.cfg.name, department: e.cfg.department, lastActivity: e.lastActivity })), Date.now(), days, isParkNote),
 });
+
+// ---- the founder's proposals (org.ts): kept in org.json per office (hr.json before Phase 3); Ahmed decides, the office applies them
+interface OrgDoc { next: number; nextGroup?: number; proposals: Proposal[] }
+const orgFile = (o: OfficeRt) => path.join(o.store.dir, "org.json");
+const okDoc = (d: unknown) => !!d && typeof (d as OrgDoc).next === "number" && Array.isArray((d as OrgDoc).proposals);
+const loadOrg = (o: OfficeRt): OrgDoc => fs.existsSync(orgFile(o)) || !fs.existsSync(path.join(o.store.dir, "hr.json"))
+  ? readJsonSafe<OrgDoc>(orgFile(o), () => ({ next: 1, proposals: [] }), { validate: okDoc, label: "org" })
+  : upgradeHr(readJsonSafe<OrgDoc>(path.join(o.store.dir, "hr.json"), () => ({ next: 1, proposals: [] }), { validate: okDoc, label: "hr" }));
+// Phase 2 proposals: a hire had no tools or schedules, an edit carried its new instructions as `prompt`.
+function upgradeHr(doc: OrgDoc): OrgDoc {
+  for (const p of doc.proposals as Array<Proposal & { prompt?: string }>) {
+    if (p.hire) { p.hire.capabilities ??= []; p.hire.schedules ??= []; }
+    if (p.kind === "edit" && !p.change && typeof p.prompt === "string") { p.change = { prompt: p.prompt }; delete p.prompt; }
+  }
+  return doc;
+}
+const saveOrg = (o: OfficeRt, doc: OrgDoc) => writeJsonAtomicSync(orgFile(o), doc);
+// The park note is in the office's language: it is told by the text before its first placeholder.
+const isParkNote = (text: string) => { const head = t("server.fallback.waiting", { time: "\u0000" }).split("\u0000")[0].trim(); return !!head && text.includes(head); };
+// The capability catalogue as it stands now: Chrome, and every Integration Market entry (available = connected and working).
+const metaForOffice = (o: OfficeRt) => officeMetaConfig(R, o.def.id, settings.offices.map((d) => d.id), !settings.multiOffice);
+const capabilitiesNow = (o: OfficeRt) => listCapabilities({
+  integrations: listIntegrations().map((i) => ({ id: i.id, name: i.name, connected: i.added && i.ok !== false, writes: !i.readOnly && (i.tools ? i.tools.write > 0 : true) })),
+  extra: metaCapabilities(!!metaForOffice(o)),
+});
+const founderOf = (o: OfficeRt) => [...o.employees.values()].find((e) => e.cfg.founder);
+const orgCtx = (o: OfficeRt, pending: Proposal[]) => ({
+  employeeIds: [...o.employees.keys()], headcount: o.employees.size, max: settings.maxEmployees, pending,
+  founderId: founderOf(o)?.cfg.id, capabilities: capabilitiesNow(o), knownModel: (m: string) => !!pickModel(m),
+});
+// One or more proposals from the founder. A team is checked as a whole (each hire counts the ones before it) and stored as one group,
+// or not at all.
+function propose(o: OfficeRt, by: Employee, items: unknown[], team = false): { ok: true; ids: number[]; group?: number } | { ok: false; error: string } {
+  if (!by.cfg.founder) return { ok: false, error: t("server.org.founderOnly") };
+  if (!items.length) return { ok: false, error: "nothing to propose" };
+  const doc = loadOrg(o);
+  const group = team ? (doc.nextGroup ?? 1) : undefined;
+  const pending = doc.proposals.filter((x) => x.status === "pending");
+  const made: Proposal[] = [];
+  for (const [i, p] of items.entries()) {
+    const r = validateProposal({ ...(p as object), by: by.cfg.id, ...(group !== undefined ? { group } : {}) }, orgCtx(o, [...pending, ...made]));
+    if (!r.ok) return { ok: false, error: items.length > 1 ? `#${i + 1}: ${r.error}` : r.error };
+    made.push({ ...r.value, id: doc.next + i, status: "pending", created: Date.now() });
+  }
+  saveOrg(o, { next: doc.next + made.length, nextGroup: group !== undefined ? group + 1 : doc.nextGroup, proposals: [...doc.proposals, ...made] });
+  broadcast({ type: "board", office: o.def.id, board: boardPayload(o) }); // the UI and the bot see new proposals with the board
+  return { ok: true, ids: made.map((x) => x.id), ...(group !== undefined ? { group } : {}) };
+}
+
+// Approving one proposal: checked again against the office as it is now (the cap, the employee, the capabilities), marked decided
+// before anything is applied (a second click finds it decided), then applied with the office's own hire / edit / fire.
+async function approveProposal(o: OfficeRt, id: number): Promise<{ ok: true; p: Proposal } | { ok: false; status: number; error: string }> {
+  const doc = loadOrg(o);
+  const p = doc.proposals.find((x) => x.id === id);
+  if (!p) return { ok: false, status: 404, error: t("server.notFound") };
+  if (p.status !== "pending") return { ok: false, status: 409, error: t("server.org.alreadyDecided", { id: p.id }) };
+  if (p.kind === "hire" && o.employees.size >= settings.maxEmployees) return { ok: false, status: 409, error: t("server.org.cap", { max: settings.maxEmployees }) };
+  const target = p.target ? o.employees.get(p.target) : undefined;
+  if (p.kind !== "hire" && (!target || target.cfg.founder)) return { ok: false, status: 409, error: t("server.org.targetGone", { id: p.target ?? "" }) };
+  const again = validateProposal(p, orgCtx(o, []));
+  if (!again.ok) return { ok: false, status: 409, error: again.error };
+  p.status = "approved";
+  p.decided = Date.now();
+  saveOrg(o, doc);
+  try { p.result = await applyProposal(o, { ...p, ...again.value }, target); } // the checked copy: every field complete
+  catch (err) { p.result = `failed: ${(err as Error).message}`; console.error(`[org] proposal #${p.id}: ${(err as Error).message}`); }
+  saveOrg(o, { ...loadOrg(o), proposals: loadOrg(o).proposals.map((x) => (x.id === p.id ? p : x)) });
+  decided(o, p, target?.cfg.name);
+  return { ok: true, p };
+}
+// A rejection with a note: the founder gets it as a task, to send a revised proposal (or drop it).
+function noteToFounder(o: OfficeRt, list: Proposal[], note?: string) {
+  const f = founderOf(o);
+  if (!f || !note || !list.length) return;
+  const k = o.board.addTask(f.cfg.id, t("server.org.rejectedTask", { ids: list.map((p) => `#${p.id}`).join(", ") }), t("server.org.rejectedTaskDetail", { note, ids: list.map((p) => `#${p.id}`).join(", ") }), "user", false);
+  launch(o, k);
+}
+function decided(o: OfficeRt, p: Proposal, targetName?: string) {
+  logEvent(o, { kind: "org_decided", emp: p.target, empName: p.hire?.name ?? targetName, by: "user", data: { id: p.id, proposal: p.kind, status: p.status } });
+  broadcast({ type: "board", office: o.def.id, board: boardPayload(o) });
+}
+async function applyProposal(o: OfficeRt, p: Proposal, target?: Employee): Promise<string> {
+  if (p.kind === "hire" && p.hire) {
+    const h = p.hire; // HireSpec fields only: never manager or founder; tools only from the catalogue
+    const e = hireEmployee(o, { name: h.name, role: h.role, prompt: h.prompt, department: h.department, model: pickModel(h.model), fallbackModel: pickModel(h.fallbackModel), permissionMode: h.permissionMode }, "user");
+    if (h.capabilities.length) await saveEmployee(o, e, applyCapabilities(e.cfg, h.capabilities));
+    setSchedulesOf(o, e.cfg.id, h.schedules, `org${p.id}`);
+    return e.cfg.id;
+  }
+  if (!target) throw new Error("the employee left");
+  if (p.kind === "edit" && p.change) {
+    await editEmployee(o, target, p.change, "user");
+    if (p.change.schedules) setSchedulesOf(o, target.cfg.id, p.change.schedules, `org${p.id}`);
+    return target.cfg.id;
+  }
+  if (p.kind === "retire") {
+    const id = target.cfg.id;
+    const r = await fireEmployee(o, target, "user");
+    return r.archived ?? id;
+  }
+  if (p.kind === "appoint_manager") { await appointManager(o, target); return target.cfg.id; }
+  throw new Error(`cannot apply ${p.kind}`);
+}
+// An employee's recurring work from a proposal replaces what that employee had.
+function setSchedulesOf(o: OfficeRt, owner: string, list: ScheduleSpec[], prefix: string) {
+  const now = Date.now();
+  const kept = loadSchedules(o).filter((s) => s.owner !== owner);
+  saveSchedules(o, [...kept, ...list.map((s, i): Schedule => ({ id: `${prefix}-${i + 1}`, owner, title: s.title, detail: s.detail, when: s.when, review: s.review, enabled: true, lastRun: now }))]);
+}
+// One project manager per office: appointing a new one relieves the previous.
+async function appointManager(o: OfficeRt, e: Employee) {
+  for (const other of o.employees.values()) if (other !== e && other.cfg.manager) await saveEmployee(o, other, { ...other.cfg, manager: false });
+  if (!e.cfg.manager) await saveEmployee(o, e, { ...e.cfg, manager: true });
+}
+
+// ---- the approval gate: requests in actions.json per office; Ahmed decides; approved ones run through a handler ----
+export interface Handler {
+  capability: string;
+  retry: boolean;
+  // a reason this request must not run now (e.g. the customer wrote again): the request ends failed with it, no retry
+  precheck?(payload: unknown, o: OfficeRt, a: Action): string | undefined;
+  run(payload: unknown, o: OfficeRt, a: Action, save: (progress: Record<string, unknown>) => void): Promise<{ text: string; links: string[] }>;
+}
+const handlers = new Map<string, Handler>();
+export function registerHandler(kind: string, h: Handler) { handlers.set(kind, h); }
+if (process.env.PIXEL_OFFICE_TEST_HANDLERS === "1") {
+  let runs = 0;
+  registerHandler("test.echo", { capability: "test", retry: false, run: async (p) => ({ text: `echo ${(p as { text: string }).text} (run ${++runs})`, links: [] }) });
+}
+const META_ACCOUNT_CHANGED = "حساب Meta للمكتب اتغيّر أو مش متاح. اربط الحساب الصحيح واطلب موافقة جديدة.";
+function actionMetaConfig(o: OfficeRt, a: Action): MetaConfig {
+  const cfg = metaForOffice(o);
+  if (!cfg || a.account !== metaAccount(cfg)) throw new Error(META_ACCOUNT_CHANGED);
+  return cfg;
+}
+
+registerHandler("meta.publish", {
+  capability: "meta.publish", retry: true,
+  run: async (payload, o, a, save) => {
+    const cfg = actionMetaConfig(o, a);
+    try { return await runPublish(metaClient(cfg), payload as PublishPayload, a.preview.images, a.progress ?? {}, (progress) => {
+      if (Object.values(progress).includes("sending")) actionMetaConfig(o, a);
+      save(progress);
+    }); }
+    catch (err) { throw new Error(stripToken(cfg, (err as Error).message)); }
+  },
+});
+// ---- the inbox: DMs and comments, kept in inbox.json per office; the first holder of meta.inbox gets a task when customers write ----
+interface InboxDoc { account?: string; threads: Thread[]; lastFetch?: number }
+const inboxFile = (o: OfficeRt) => path.join(o.store.dir, "inbox.json");
+function loadInbox(o: OfficeRt, cfg = metaForOffice(o)): InboxDoc {
+  const account = cfg && metaAccount(cfg);
+  if (!account) return { threads: [] };
+  const doc = readJsonSafe<InboxDoc>(inboxFile(o), () => ({ threads: [] }), { validate: (d) => !!d && Array.isArray((d as InboxDoc).threads), label: "inbox" });
+  return doc.account === account ? doc : { account, threads: [] };
+}
+const saveInbox = (o: OfficeRt, doc: InboxDoc) => writeJsonAtomicSync(inboxFile(o), doc);
+const INBOX_MS = Number(process.env.PIXEL_OFFICE_INBOX_MS) > 0 ? Number(process.env.PIXEL_OFFICE_INBOX_MS) : 2 * 60e3;
+const INBOX_BACKOFF = [2, 5, 15, 30].map((m) => m * 60e3);
+const inboxState = new Map<string, { account: string; nextAt: number; fails: number; lastErrorEvent: number; running: boolean }>();
+const inboxHolders = (o: OfficeRt) => [...o.employees.values()].filter((e) => e.cfg.capabilities?.includes("meta.inbox")).sort((a, b) => a.cfg.id.localeCompare(b.cfg.id));
+// Posts the office published in the last 30 days (their comments are watched), from finished meta.publish requests.
+function publishedPosts(o: OfficeRt, account: string, days = 30) {
+  const since = Date.now() - days * 86400e3, out: Array<{ platform: "facebook" | "instagram"; id: string; at: number; caption: string }> = [];
+  for (const a of loadActions(o).actions) {
+    if (a.kind !== "meta.publish" || a.account !== account || !a.progress || (a.triedAt ?? a.created) < since) continue;
+    for (const platform of ["facebook", "instagram"] as const) {
+      const p = a.progress[platform] as Published | undefined;
+      if (p?.id) out.push({ platform, id: p.id, at: a.triedAt ?? a.created, caption: (a.payload as PublishPayload).captions?.[platform] ?? "" });
+    }
+  }
+  return out;
+}
+// meta_insights: the office's posts in the window, one entry per publish request; cached an hour per office.
+const insightsCache = new Map<string, { account: string; reports: Map<string, { at: number; report: InsightsReport }> }>();
+async function insightsOf(o: OfficeRt, days: number): Promise<InsightsReport> {
+  const cfg = metaForOffice(o);
+  if (!cfg) throw new Error(META_ACCOUNT_CHANGED);
+  const account = metaAccount(cfg);
+  const since = Date.now() - days * 86400e3, posts: PostRef[] = [];
+  for (const a of loadActions(o).actions) {
+    if (a.kind !== "meta.publish" || a.account !== account || !a.progress || (a.triedAt ?? a.created) < since) continue;
+    const fb = (a.progress.facebook as Published | undefined)?.id, ig = (a.progress.instagram as Published | undefined)?.id;
+    if (!fb && !ig) continue;
+    const c = (a.payload as PublishPayload).captions ?? {};
+    posts.push({ action: a.id, at: a.triedAt ?? a.created, caption: c.facebook ?? c.instagram ?? "", ...(fb ? { facebookId: fb } : {}), ...(ig ? { instagramId: ig } : {}) });
+  }
+  const previous = insightsCache.get(o.def.id);
+  const reports = previous?.account === account ? previous.reports : new Map();
+  insightsCache.set(o.def.id, { account, reports });
+  try {
+    const report = await insightsReport(metaClient(cfg), posts, days, Date.now(), reports);
+    const current = metaForOffice(o);
+    if (!current || metaAccount(current) !== account) throw new Error(META_ACCOUNT_CHANGED);
+    return report;
+  }
+  catch (err) { throw new Error(stripToken(cfg, (err as Error).message)); }
+}
+async function checkInbox(o: OfficeRt) {
+  const cfg = metaForOffice(o);
+  const holders = inboxHolders(o);
+  if (!cfg || !holders.length) return;
+  const account = metaAccount(cfg);
+  const previous = inboxState.get(o.def.id);
+  if (previous?.running) return;
+  const st = previous?.account === account ? previous : { account, nextAt: 0, fails: 0, lastErrorEvent: 0, running: false };
+  inboxState.set(o.def.id, st);
+  const now = Date.now();
+  if (st.running || now < st.nextAt) return;
+  st.running = true;
+  try {
+    const doc = loadInbox(o, cfg);
+    const since = doc.lastFetch ? doc.lastFetch - 10 * 60e3 : now - 7 * 86400e3;
+    const c = metaClient(cfg);
+    const fetched = [...await c.fetchDMs(since), ...await c.fetchComments(publishedPosts(o, account).map(({ platform, id }) => ({ platform, id })), since)];
+    const current = metaForOffice(o);
+    if (!current || metaAccount(current) !== account) return;
+    const cur = loadInbox(o, cfg); // a reply may have been stored meanwhile
+    const r = mergeFetched(cur.threads, fetched, now);
+    saveInbox(o, { account, threads: r.threads, lastFetch: now });
+    st.fails = 0;
+    st.nextAt = now + INBOX_MS;
+    if (r.newCustomerMessages > 0) {
+      const head = t("server.meta.inboxTask", { n: "" }).split("(")[0].trim();
+      const holder = holders[0];
+      const open = o.board.tasks.some((k) => k.owner === holder.cfg.id && k.status !== "done" && k.title.startsWith(head));
+      if (!open) {
+        const k = o.board.addTask(holder.cfg.id, t("server.meta.inboxTask", { n: r.newCustomerMessages }), t("server.meta.inboxTaskDetail"), "system", false);
+        launch(o, k);
+      }
+    }
+  } catch (err) {
+    const msg = stripToken(cfg, err instanceof Error ? err.message : String(err));
+    st.fails++;
+    st.nextAt = now + INBOX_BACKOFF[Math.min(st.fails, INBOX_BACKOFF.length) - 1];
+    if (now - st.lastErrorEvent >= 3600e3) {
+      st.lastErrorEvent = now;
+      logEvent(o, { kind: "inbox_error", by: "system", data: { message: msg.slice(0, 300) } });
+      console.warn(`[inbox] ${o.def.id}: ${msg}`);
+    }
+  } finally { st.running = false; }
+}
+registerHandler("meta.reply", {
+  capability: "meta.inbox", retry: false,
+  precheck: (payload, o, a) => {
+    const p = payload as { thread: string; basedOn: string };
+    const th = loadInbox(o).threads.find((x) => x.id === p.thread);
+    if (!th) return t("server.meta.noThread", { thread: p.thread });
+    if (lastCustomerId(th) !== p.basedOn) return t("server.meta.stale", { name: th.customer.name });
+    if (!windowOpen(th, Date.now())) return t("server.meta.expired", { name: th.customer.name });
+    if (th.status !== "open") return "المحادثة اترد عليها أو اتقفلت بالفعل.";
+    if (loadActions(o).actions.some((other) => {
+      if (other.id === a.id || other.kind !== a.kind || other.account !== a.account || !other.progress?.reply) return false;
+      const reply = other.payload as typeof p;
+      return reply.thread === p.thread && reply.basedOn === p.basedOn;
+    })) return "فيه رد اتبعت أو في انتظار تأكيد Meta على نفس رسالة العميل.";
+    return undefined;
+  },
+  run: async (payload, o, a, save) => {
+    const p = payload as { thread: string; text: string; basedOn: string };
+    const cfg = actionMetaConfig(o, a);
+    const th = loadInbox(o, cfg).threads.find((x) => x.id === p.thread);
+    if (!th) throw new Error(t("server.meta.noThread", { thread: p.thread }));
+    save({ reply: "sending" });
+    let sent: { id: string };
+    try { sent = th.channel === "messenger" || th.channel === "instagram_dm" ? await metaClient(cfg).sendDM(th, p.text) : await metaClient(cfg).replyComment(th, p.text); }
+    catch (err) { throw new Error(stripToken(cfg, (err as Error).message)); }
+    const text = t("server.meta.sent", { name: th.customer.name });
+    save({ reply: { id: sent.id, text } });
+    try {
+      const current = metaForOffice(o);
+      if (current && metaAccount(current) === a.account) {
+        const doc = loadInbox(o, current);
+        const cur = doc.threads.find((x) => x.id === p.thread);
+        if (cur && !cur.messages.some((m) => m.id === sent.id)) {
+          cur.messages.push({ id: sent.id, from: "page", text: p.text, at: Date.now() });
+          if (lastCustomerId(cur) === p.basedOn) cur.status = "answered";
+          cur.updated = Date.now();
+          saveInbox(o, doc);
+        }
+      }
+    } catch (err) { console.warn("[inbox] Could not update the local inbox after a confirmed reply", (err as Error).message); }
+    return { text, links: [] };
+  },
+});
+interface ActionsDoc { next: number; actions: Action[] }
+const actionsFile = (o: OfficeRt) => path.join(o.store.dir, "actions.json");
+function loadActions(o: OfficeRt): ActionsDoc {
+  const file = actionsFile(o);
+  try {
+    const doc: ActionsDoc = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (Number.isSafeInteger(doc?.next) && doc.next > 0 && Array.isArray(doc.actions)) return doc;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT" && !fs.existsSync(`${file}.bak`)) return { next: 1, actions: [] };
+  }
+  // Restoring an older snapshot could erase a marker for a write Meta already accepted.
+  throw new Error("actions.json is missing or unreadable. Check Meta before recovering the action log.");
+}
+function saveActions(o: OfficeRt, doc: ActionsDoc) {
+  writeJsonAtomicSync(actionsFile(o), doc, { backup: false });
+}
+function updateAction(o: OfficeRt, id: number, fn: (a: Action) => Action): Action | undefined {
+  const doc = loadActions(o);
+  const i = doc.actions.findIndex((x) => x.id === id);
+  if (i < 0) return undefined;
+  doc.actions[i] = fn(doc.actions[i]);
+  saveActions(o, doc);
+  return doc.actions[i];
+}
+// What a request may show: JPEG, PNG or WebP (by their first bytes, not the name), 8 MB at most (Instagram's limit).
+const IMAGE_MAX = 8 * 1024 * 1024;
+function imageType(b: Buffer): string | undefined {
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return ".jpg";
+  if (b.length >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return ".png";
+  if (b.length >= 12 && b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP") return ".webp";
+  return undefined;
+}
+// A file an employee may show with a request: inside its working folder (or the office data folder), and there.
+function imageOf(o: OfficeRt, e: Employee | undefined, file: string): string | undefined {
+  const roots = [e?.cfg.cwd, o.store.dir].filter((x): x is string => !!x).map((r) => path.resolve(r));
+  const abs = path.resolve(e?.cfg.cwd ?? o.store.dir, file);
+  let real: string;
+  try { real = fs.realpathSync(abs); } catch { return undefined; }
+  return roots.some((r) => { try { const rr = fs.realpathSync(r); return real === rr || real.startsWith(rr + path.sep); } catch { return false; } }) && fs.statSync(real).isFile() ? real : undefined;
+}
+function request(o: OfficeRt, self: Employee, r: RequestIn): { ok: true; id: number } | { ok: false; error: string } {
+  if (r.kind !== "manual") {
+    const h = handlers.get(r.kind);
+    if (!h || h.capability !== r.capability) return { ok: false, error: t("server.actions.unknownKind", { kind: r.kind }) };
+    if (!self.cfg.capabilities?.includes(r.capability)) return { ok: false, error: t("server.actions.noCapability", { capability: r.capability }) }; // Review Focus 5
+  }
+  const cfg = isMetaAction(r) ? metaForOffice(o) : null;
+  if (isMetaAction(r) && !cfg) return { ok: false, error: META_ACCOUNT_CHANGED };
+  if (r.preview.text.length > 20_000) return { ok: false, error: "Approval preview is too long. Shorten the request before submitting it." };
+  const summary = clean(r.summary, 300).replace(/\s+/g, " ");
+  if (!summary) return { ok: false, error: "a summary is required" };
+  const doc = loadActions(o);
+  // the images are copied when asked: what Ahmed sees on the card is what runs, whatever happens to the files after
+  const found: Array<{ data: Buffer; ext: string }> = [];
+  for (const f of r.preview.images.slice(0, 10)) {
+    const real = imageOf(o, self, f);
+    if (!real) return { ok: false, error: t("server.actions.badImage", { file: f }) };
+    const data = fs.statSync(real).size <= IMAGE_MAX ? fs.readFileSync(real) : Buffer.alloc(0);
+    const ext = imageType(data);
+    if (!ext) return { ok: false, error: t("server.actions.badImage", { file: f }) }; // only real images: never a config file or a key
+    found.push({ data, ext });
+  }
+  const dir = path.join(o.store.dir, "action-images");
+  if (found.length) fs.mkdirSync(dir, { recursive: true });
+  const images = found.map((x, n) => { const f = path.join(dir, `${doc.next}-${n}${x.ext}`); fs.writeFileSync(f, x.data); return f; });
+  const a: Action = { id: doc.next, by: self.cfg.id, capability: r.capability, kind: r.kind, summary, preview: { text: r.preview.text, images }, payload: r.payload,
+    approvalRef: crypto.randomBytes(12).toString("hex"),
+    ...(cfg ? { account: metaAccount(cfg) } : {}),
+    ...(r.at !== undefined ? { at: r.at } : {}), status: "pending", created: Date.now(), tries: 0, retry: r.kind !== "manual" && !!handlers.get(r.kind)?.retry };
+  saveActions(o, { next: doc.next + 1, actions: [...doc.actions, a] });
+  logEvent(o, { kind: "action_requested", emp: self.cfg.id, empName: self.cfg.name, by: self.cfg.id, data: { id: a.id, action: a.kind } });
+  return { ok: true, id: a.id };
+}
+// Tell the employee what became of its request (when it is free: never in the middle of a turn).
+function reportBack(o: OfficeRt, a: Action) {
+  const e = o.employees.get(a.by);
+  if (!e) return;
+  const v = { id: a.id, summary: a.summary };
+  const note = a.note ? t("server.actions.notePrefix", { note: a.note }) : "";
+  const msg = a.status === "done" ? (a.kind === "manual" ? t("server.actions.approvedManual", v) : t("server.actions.done", { ...v, result: [a.result?.text, ...(a.result?.links ?? [])].filter(Boolean).join(" ") }))
+    : a.status === "failed" ? t("server.actions.failed", { ...v, error: a.error ?? "" })
+    : a.status === "rejected" ? t("server.actions.rejected", { ...v, note })
+    : a.status === "sent_back" ? t("server.actions.sentBack", { ...v, note: a.note ?? "" }) : "";
+  if (msg) e.sendWhenFree(msg);
+}
+// Runs one request if it is (still) due. Marked running and saved before the handler starts, its progress saved as it goes.
+async function runAction(o: OfficeRt, id: number) {
+  const now = Date.now();
+  const retryKinds = new Set([...handlers].filter(([, h]) => h.retry).map(([k]) => k));
+  const cur = loadActions(o).actions.find((x) => x.id === id);
+  if (!cur || !dueActions([cur], now, retryKinds).length) return;
+  if (cur.kind === "manual") { const a = updateAction(o, id, (x) => finishAction(startAction(x, now), { ok: true, text: "", links: [] }, now)); if (a) reportBack(o, a); return; }
+  const h = handlers.get(cur.kind);
+  const fail = (error: string, final: boolean) => {
+    const a = updateAction(o, id, (x) => {
+      const uncertain = unconfirmedDelivery(x);
+      return { ...finishAction(x, { ok: false, error: uncertain ? `${UNCONFIRMED_DELIVERY}\n${error}` : error }, Date.now()), ...(final || uncertain ? { retry: false } : {}) };
+    });
+    if (!a) return;
+    logEvent(o, { kind: "action_failed", emp: a.by, by: "system", data: { id: a.id, action: a.kind, error } });
+    // a request that will be tried again says so only when it gives up
+    if (a.retry === false || !h?.retry || a.tries >= MAX_TRIES) reportBack(o, a);
+  };
+  if (!h) return fail(t("server.actions.unknownKind", { kind: cur.kind }), true);
+  if (isMetaAction(cur)) {
+    try { actionMetaConfig(o, cur); } catch { return fail(META_ACCOUNT_CHANGED, true); }
+    const owner = o.employees.get(cur.by);
+    if (!owner?.cfg.capabilities?.includes(h.capability)) return fail(t("server.actions.noCapability", { capability: h.capability }), true);
+  }
+  const stop = h.precheck?.(cur.payload, o, cur);
+  if (stop) return fail(stop, true);
+  const running = updateAction(o, id, (x) => startAction(x, now))!;
+  try {
+    const r = await h.run(running.payload, o, running, (progress) => {
+      if (!updateAction(o, id, (x) => ({ ...x, progress: { ...(x.progress ?? {}), ...progress } }))) throw new Error("Could not save delivery progress");
+    });
+    const a = updateAction(o, id, (x) => finishAction(x, { ok: true, text: r.text, links: r.links }, Date.now()));
+    if (a) { logEvent(o, { kind: "action_done", emp: a.by, by: "system", data: { id: a.id, action: a.kind } }); reportBack(o, a); }
+  } catch (err) { fail(err instanceof Error ? err.message : String(err), false); }
+}
+const runningNow = new Set<string>();
+function runDue(o: OfficeRt) {
+  const retryKinds = new Set([...handlers].filter(([, h]) => h.retry).map(([k]) => k));
+  for (const a of dueActions(loadActions(o).actions, Date.now(), retryKinds)) {
+    const key = `${o.def.id}:${a.id}`;
+    if (runningNow.has(key)) continue;
+    runningNow.add(key);
+    void runAction(o, a.id).catch((err) => console.error(`[actions] #${a.id}: ${err instanceof Error ? err.message : err}`)).finally(() => runningNow.delete(key));
+  }
+}
+function recoverActions(o: OfficeRt) {
+  const doc = loadActions(o);
+  if (!doc.actions.some((a) => a.status === "running")) return;
+  const actions = recover(doc.actions);
+  saveActions(o, { ...doc, actions });
+  for (let i = 0; i < actions.length; i++) {
+    if (doc.actions[i].status === "running" && (actions[i].status === "failed" || actions[i].status === "done")) reportBack(o, actions[i]);
+  }
+}
+function decideAction(o: OfficeRt, id: number, to: "approved" | "rejected" | "sent_back", note?: string): { ok: true; a: Action } | { ok: false; status: number; error: string } {
+  const doc = loadActions(o);
+  const cur = doc.actions.find((x) => x.id === id);
+  if (!cur) return { ok: false, status: 404, error: t("server.notFound") };
+  const r = decide(cur, to, Date.now(), note);
+  if ("error" in r) return { ok: false, status: 409, error: t("server.org.alreadyDecided", { id }) };
+  doc.actions = doc.actions.map((x) => (x.id === id ? r : x));
+  saveActions(o, doc);
+  logEvent(o, { kind: "action_decided", emp: r.by, by: "user", data: { id, action: r.kind, status: to } });
+  if (to === "approved") runDue(o);
+  else reportBack(o, r);
+  return { ok: true, a: r };
+}
+
+// ---- the company goal: company/goal.md in the office cwd; a new goal gives the founder one open "review the team" task ----
+const goalFile = (o: OfficeRt) => path.join(o.def.cwd, "company", "goal.md");
+const readGoal = (o: OfficeRt) => { try { return fs.readFileSync(goalFile(o), "utf8").trim(); } catch { return ""; } };
+function setGoal(o: OfficeRt, text: string): Task | undefined {
+  fs.mkdirSync(path.dirname(goalFile(o)), { recursive: true });
+  writeFileAtomicSync(goalFile(o), text.trim() + "\n");
+  const f = founderOf(o);
+  if (!f) return undefined;
+  const title = t("server.org.goalTask");
+  const open = o.board.tasks.find((k) => k.owner === f.cfg.id && k.title === title && k.status !== "done");
+  const detail = t("server.org.goalTaskDetail", { goal: text.trim() });
+  if (open) {
+    o.board.updateTask(open.id, { detail }, "user");
+    if (open.status !== "doing") { if (open.status !== "todo") o.board.updateTask(open.id, { status: "todo" }, "user"); launch(o, open); }
+    return open;
+  }
+  const k = o.board.addTask(f.cfg.id, title, detail, "user", false);
+  launch(o, k);
+  return k;
+}
 
 // Office tools for engines that run as a separate program (Codex): the same definitions Claude gets in-process, served over
 // MCP streamable HTTP. One unguessable address per employee and server run, so a process can only ever act as the employee it serves.
@@ -441,12 +915,67 @@ function closeStuckDiscovery(o: OfficeRt, now = Date.now()) {
   nudgeManager(o);
 }
 
+// ---- the office tick: recurring tasks, tasks parked on a used-up plan, and keeping the Mac awake at night ----
+const schedulesFile = (o: OfficeRt) => path.join(o.store.dir, "schedules.json");
+const loadSchedules = (o: OfficeRt): Schedule[] => readJsonSafe<Schedule[]>(schedulesFile(o), () => [], { validate: Array.isArray, label: "schedules" });
+const saveSchedules = (o: OfficeRt, list: Schedule[]) => writeJsonAtomicSync(schedulesFile(o), list);
+
+function tick(o: OfficeRt, now = new Date()) {
+  // (a) recurring tasks whose time came; a run missed while the Mac slept happens once
+  const list = loadSchedules(o);
+  const due = dueSchedules(list, now);
+  for (const s of due) {
+    if (!o.employees.has(s.owner)) continue;
+    const k = o.board.addTask(s.owner, s.title, s.detail, "schedule", s.review);
+    s.lastRun = now.getTime();
+    launch(o, k);
+  }
+  if (due.length) saveSchedules(o, list);
+  // (b) tasks parked on a used-up plan whose reset time came
+  for (const k of o.board.tasks) {
+    if (k.status !== "blocked" || k.limitWaitUntil === undefined || k.limitWaitUntil > now.getTime()) continue;
+    o.board.updateTask(k.id, { status: "todo" }, "system");
+    o.board.markTask(k.id, { limitWaitUntil: null, switches: 0, model: null }); // a reset came: start over on the primary, with switches again
+    launch(o, k);
+  }
+  // (c) approved requests whose time came, and failed ones that retry
+  runDue(o);
+  // (d) the inbox, every 2 minutes while someone holds meta.inbox (backs off on Graph errors)
+  void checkInbox(o).catch((err) => console.error(`[inbox] ${err instanceof Error ? err.message : err}`));
+  // (e) the night window: the Mac stays awake (caffeinate) so nightly work runs
+  keepAwake(now);
+}
+
+let caffeinate: ReturnType<typeof spawn> | undefined;
+const hm = (s: string) => { const [h, m] = s.split(":").map(Number); return h * 60 + m; };
+function keepAwake(now: Date) {
+  if (process.platform !== "darwin" || (caffeinate && caffeinate.exitCode === null)) return;
+  const w = settings.awakeWindow ?? { from: "23:00", to: "11:00" };
+  const from = hm(w.from), to = hm(w.to), cur = now.getHours() * 60 + now.getMinutes();
+  const inside = from <= to ? cur >= from && cur < to : cur >= from || cur < to;
+  if (!inside) return;
+  const left = ((to - cur + 1440) % 1440) * 60 - now.getSeconds();
+  try {
+    caffeinate = spawn("caffeinate", ["-i", "-t", String(Math.max(60, left))], { stdio: "ignore" });
+    caffeinate.on("error", () => { caffeinate = undefined; });
+  } catch { caffeinate = undefined; }
+}
+const TICK_MS = Number(process.env.PIXEL_OFFICE_TICK_MS) > 0 ? Number(process.env.PIXEL_OFFICE_TICK_MS) : 60e3;
+
 function openOffice(def: OfficeDef): OfficeRt {
   if (!def.name) def.name = t("ui.offices.default");
   const store = storeFor(def);
   const employees = new Map<string, Employee>();
   let manager: string | undefined;
-  for (const cfg of loadEmployees(def)) {
+  const cfgs = loadEmployees(def);
+  // one founder per office: an explicit `founder: true` wins over an old `hr: true`; the others lose the flag (and say so)
+  const founders = cfgs.filter((c) => c.founder);
+  const keeper = founders.find((c) => !c.founderFromHr) ?? founders[0];
+  for (const f of founders) {
+    if (f !== keeper) { console.warn(`[office] ${f.name} (${f.id}) was also marked as the founder; ${keeper.name} stays the founder`); f.founder = undefined; }
+    if (f !== keeper || f.founderFromHr) { f.founderFromHr = undefined; writeAgentFile(f); } // hr: true is written back as founder: true
+  }
+  for (const cfg of cfgs) {
     if (employees.has(cfg.id)) throw new Error(t("server.duplicateId", { id: cfg.id }));
     // one project manager per office, also when agent.md files were edited by hand: the first one keeps the role
     if (cfg.manager && manager) { console.warn(t("server.board.extraManager", { name: cfg.name, manager })); cfg.manager = false; writeAgentFile(cfg); }
@@ -478,6 +1007,7 @@ function openOffice(def: OfficeDef): OfficeRt {
   board.on("status", safe("progress", (k: Task, prev: TaskStatus) => { if (k.status === "done" && prev !== "done") o.progress.award(k); }));
   o.progress.on("change", safe("progress change", () => broadcast({ type: "progress", office: def.id, progress: o.progress.state() })));
   for (const e of employees.values()) e.setColleagues(colleaguesOf(o));
+  safe(`action recovery of ${def.id}`, () => recoverActions(o))();
   return o;
 }
 // A brand-new office gets three sample employees so the first screen isn't empty (PIXEL_OFFICE_SAMPLES=0 disables).
@@ -510,9 +1040,13 @@ app.use(guard.middleware);
 app.use(express.json({ limit: "1mb" }));
 app.use(express.static(path.join(PKG_ROOT, "web")));
 
+// What an employee can use now, as capability ids: Chrome and the integrations set on it (by the founder or by hand).
+// what an employee holds: Chrome and its integrations from their switches, and the office's own capabilities (meta.*) from its list
+const toolsOf = (cfg: EmployeeConfig) => [...(cfg.chrome ? ["chrome"] : []), ...(cfg.integrations ?? []).map((i) => `integration:${i}`),
+  ...(cfg.capabilities ?? []).filter((c) => c !== "chrome" && !c.startsWith("integration:"))];
 function publicInfo(e: Employee) {
   const { id, name, role, color, look, officeId } = e.cfg;
-  return { id, office: officeId, name, role, color, look, engine: e.engine, status: e.status, cost: e.cost, context: e.context, task: e.currentTask ?? null, model: e.model ?? e.cfg.model ?? null, sickUntil: e.sickUntil || undefined, manager: !!e.cfg.manager, queued: e.queue.length, compacting: e.isCompacting,
+  return { id, office: officeId, name, role, color, look, engine: e.engine, status: e.status, cost: e.cost, context: e.context, task: e.currentTask ?? null, model: e.model ?? e.cfg.model ?? null, sickUntil: e.sickUntil || undefined, manager: !!e.cfg.manager, founder: !!e.cfg.founder, department: e.cfg.department ?? null, capabilities: toolsOf(e.cfg), queued: e.queue.length, compacting: e.isCompacting,
     pendingAsks: e.pendingAsks, unread: unreadOf(e) };
 }
 // Answers of an employee the boss has not seen yet; kept in the office state so a reload does not forget them.
@@ -856,6 +1390,28 @@ r.post("/board/tasks/:id/start", (req: OReq, res) => {
   if (owner.inMeeting) return res.status(409).json({ error: t("server.board.inMeeting", { id: k.id, name: owner.cfg.name }) });
   res.json({ ...k, launch: launch(o, k) });
 });
+// Recurring tasks (schedules.ts): the whole list at once. A bad time spec or an unknown owner refuses the lot.
+r.get("/schedules", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  res.json(loadSchedules(o));
+});
+r.put("/schedules", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  if (!Array.isArray(req.body)) return res.status(400).json({ error: "array of schedules expected" });
+  const list: Schedule[] = [];
+  for (const [i, x] of (req.body as Array<Record<string, unknown>>).entries()) {
+    const when = String(x?.when ?? ""), owner = String(x?.owner ?? ""), title = clean(x?.title, 160);
+    if (!parseWhen(when)) return res.status(400).json({ error: `schedule ${i + 1}: bad "when" (${when})` });
+    if (!o.employees.has(owner)) return res.status(400).json({ error: `schedule ${i + 1}: unknown owner (${owner})` });
+    if (!title) return res.status(400).json({ error: `schedule ${i + 1}: title is required` });
+    const lastRun = Number(x.lastRun);
+    list.push({ id: clean(x.id, 60) || crypto.randomUUID().slice(0, 8), owner, title, detail: clean(x.detail, 8000), when, review: x.review !== false, enabled: x.enabled !== false, ...(Number.isFinite(lastRun) && lastRun > 0 ? { lastRun } : {}) });
+  }
+  saveSchedules(o, list);
+  res.json(list);
+});
 r.put("/board/tasks/:id", (req: OReq, res) => {
   const o = officeOf(req), b = req.body ?? {};
   const cur = o?.board.tasks.find((x) => x.id === Number(req.params.id));
@@ -1153,7 +1709,8 @@ r.put("/employees/:id/chrome", (req: OReq, res) => {
   const e = empOf(req);
   if (!e) return res.status(404).json({ error: t("server.notFound") });
   const on = req.body?.on === true;
-  const cfg: EmployeeConfig = { ...e.cfg, chrome: on || undefined };
+  const cfg0: EmployeeConfig = { ...e.cfg, chrome: on || undefined };
+  const cfg: EmployeeConfig = { ...cfg0, capabilities: toolsOf(cfg0).length ? toolsOf(cfg0) : undefined }; // kept in step with the tools
   writeAgentFile(cfg);
   e.setConfigQuietly(cfg);
   res.json({ ok: true, on, applies: e.busy ? "next" : "now" });
@@ -1215,7 +1772,8 @@ app.delete("/api/integrations/:id", (req, res) => {
   for (const o of offices.values()) for (const e of o.employees.values()) {
     if (!e.cfg.integrations?.includes(id)) continue;
     const ids = e.cfg.integrations.filter((x) => x !== id);
-    const cfg: EmployeeConfig = { ...e.cfg, integrations: ids.length ? ids : undefined };
+    const caps = e.cfg.capabilities?.filter((x) => x !== `integration:${id}`);
+    const cfg: EmployeeConfig = { ...e.cfg, integrations: ids.length ? ids : undefined, capabilities: caps?.length ? caps : undefined };
     writeAgentFile(cfg); e.setConfigQuietly(cfg);
   }
   res.json({ integration: view });
@@ -1224,7 +1782,8 @@ r.put("/employees/:id/integrations", (req: OReq, res) => {
   const e = empOf(req);
   if (!e) return res.status(404).json({ error: t("server.notFound") });
   const ids = Array.isArray(req.body?.ids) ? [...new Set((req.body.ids as unknown[]).map((x) => String(x)).filter((x) => entryOf(x)))] : [];
-  const cfg: EmployeeConfig = { ...e.cfg, integrations: ids.length ? ids : undefined };
+  const cfg0: EmployeeConfig = { ...e.cfg, integrations: ids.length ? ids : undefined };
+  const cfg: EmployeeConfig = { ...cfg0, capabilities: toolsOf(cfg0).length ? toolsOf(cfg0) : undefined }; // kept in step with the tools
   writeAgentFile(cfg);
   e.setConfigQuietly(cfg);
   res.json({ ok: true, ids, applies: e.busy ? "next" : "now" });
@@ -1259,6 +1818,189 @@ r.post("/employees/:id/reset", async (req: OReq, res) => {
 });
 
 // ---- HR: hire / update / fire / skills ----
+// The founder's proposals, for Ahmed (and the bot). Approving applies one through the office's own hire / edit / fire.
+r.get("/org/proposals", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const status = String(req.query.status ?? "");
+  res.json(loadOrg(o).proposals.filter((x) => !status || x.status === status));
+});
+r.post("/org/proposals/:id/approve", async (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const r2 = await approveProposal(o, Number(req.params.id));
+  if (!r2.ok) return res.status(r2.status).json({ error: r2.error });
+  res.json(r2.p);
+});
+r.post("/org/proposals/:id/reject", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const doc = loadOrg(o);
+  const p = doc.proposals.find((x) => x.id === Number(req.params.id));
+  if (!p) return res.status(404).json({ error: t("server.notFound") });
+  if (p.status !== "pending") return res.status(409).json({ error: t("server.org.alreadyDecided", { id: p.id }) });
+  p.status = "rejected";
+  p.decided = Date.now();
+  p.result = clean(req.body?.note, 2000) || undefined;
+  saveOrg(o, doc);
+  decided(o, p, p.target ? o.employees.get(p.target)?.cfg.name : undefined);
+  noteToFounder(o, [p], p.result);
+  res.json(p);
+});
+// A team: its pending proposals in id order, each checked again; one refused (the cap, a capability gone) stops only itself.
+r.post("/org/groups/:group/approve", async (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const g = Number((req.params as Record<string, string>).group);
+  const ids = loadOrg(o).proposals.filter((x) => x.group === g && x.status === "pending").map((x) => x.id).sort((a, b) => a - b);
+  if (!ids.length) return res.status(409).json({ error: t("server.org.groupDecided", { group: g }) });
+  const applied: number[] = [], refused: Array<{ id: number; error: string }> = [];
+  for (const id of ids) { const r2 = await approveProposal(o, id); if (r2.ok) applied.push(id); else refused.push({ id, error: r2.error }); }
+  res.json({ applied, refused });
+});
+r.post("/org/groups/:group/reject", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const g = Number((req.params as Record<string, string>).group), doc = loadOrg(o), note = clean(req.body?.note, 2000) || undefined;
+  const list = doc.proposals.filter((x) => x.group === g && x.status === "pending");
+  if (!list.length) return res.status(409).json({ error: t("server.org.groupDecided", { group: g }) });
+  for (const p of list) { p.status = "rejected"; p.decided = Date.now(); p.result = note; }
+  saveOrg(o, doc);
+  for (const p of list) decided(o, p);
+  noteToFounder(o, list, note);
+  res.json({ rejected: list.map((p) => p.id) });
+});
+// The local API otherwise trusts local programs. Approval data and decisions need the selected office's own credential.
+function approvalKey(officeId: string): string | undefined {
+  try {
+    const f = officeSecretFile(R, officeId, "approvals", "key");
+    const fd = fs.openSync(f, "r");
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.size > 66 || (process.platform !== "win32" && (st.mode & 0o077))) return;
+      const key = fs.readFileSync(fd, "utf8").trim();
+      return /^[a-f0-9]{64}$/i.test(key) ? key.toLowerCase() : undefined;
+    } finally { fs.closeSync(fd); }
+  } catch { return; }
+}
+r.use("/actions", (req: OReq, res, next) => {
+  const o = officeOf(req);
+  if (!o) { res.status(404).json({ error: t("server.notFound") }); return; }
+  const key = approvalKey(o.def.id);
+  const bearer = /^Bearer ([a-f0-9]{64})$/i.exec(req.get("authorization") ?? "")?.[1];
+  if (!key || !bearer || !crypto.timingSafeEqual(Buffer.from(key, "hex"), Buffer.from(bearer, "hex")) || settings.offices.some((d) => d.id !== o.def.id && approvalKey(d.id) === key)) {
+    res.status(403).json({ error: "This office's approval credential is required." }); return;
+  }
+  next();
+});
+r.get("/actions", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const status = String(req.query.status ?? "");
+  res.json(loadActions(o).actions.filter((a) => !status || a.status === status));
+});
+for (const [verb, to] of [["approve", "approved"], ["reject", "rejected"], ["sendback", "sent_back"]] as const) {
+  r.post(`/actions/:id/${verb}`, (req: OReq, res) => {
+    const o = officeOf(req);
+    if (!o) return res.status(404).json({ error: t("server.notFound") });
+    const note = clean(req.body?.note, 2000) || undefined;
+    if (to === "sent_back" && !note) return res.status(400).json({ error: "a note is required to send a request back" });
+    const r2 = decideAction(o, Number(req.params.id), to, note);
+    if (!r2.ok) return res.status(r2.status).json({ error: r2.error });
+    res.json(r2.a);
+  });
+}
+r.get("/actions/:id/image/:n", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const a = loadActions(o).actions.find((x) => x.id === Number(req.params.id));
+  const file = a?.preview.images[Number((req.params as Record<string, string>).n)];
+  const real = a && file ? imageOf(o, o.employees.get(a.by), file) : undefined; // checked again: the file may have moved
+  const data = real && fs.statSync(real).size <= IMAGE_MAX ? fs.readFileSync(real) : undefined;
+  const ext = data && imageType(data);
+  if (!data || !ext) return res.status(404).json({ error: t("server.notFound") }); // only an image, even for a request stored before copies
+  res.type(ext).send(data);
+});
+// What the founder may give an employee (the bot shows them by title on its cards).
+r.get("/capabilities", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  res.json(capabilitiesNow(o));
+});
+// the Phase 2 addresses, for one release
+r.all(/^\/hr\/proposals(.*)$/, (req: OReq, res) => res.redirect(308, req.originalUrl.replace("/hr/proposals", "/org/proposals")));
+// The company goal: what the founder builds the team for.
+r.get("/company/goal", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  res.json({ text: readGoal(o) });
+});
+r.put("/company/goal", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const text = clean(req.body?.text, 20000);
+  if (!text) return res.status(400).json({ error: t("server.org.goalEmpty") });
+  const k = setGoal(o, text);
+  res.json({ text, task: k?.id ?? null });
+});
+
+// Hire, edit and fire, shared by the boss's own routes and by approved HR proposals (`by` is who the activity log names).
+type HireInput = { name: string; role: string; prompt?: string; color?: string; look?: Record<string, unknown>; model?: string; fallbackModel?: string; department?: string; effort?: EmployeeConfig["effort"]; permissionMode?: EmployeeConfig["permissionMode"]; cwd?: string };
+function hireEmployee(o: OfficeRt, input: HireInput, by: string): Employee {
+  const { name, role } = input;
+  const color = input.color ?? "#56b6c2";
+  const dir = createEmployeeDir(o.def, {
+    name, role, color, prompt: input.prompt || t("server.defaultPrompt", { name, role }),
+    look: input.look ?? { skin: "#f1c9a5", hair: "#3b2a20", hairStyle: "short", top: color, bottom: "#2f3548", accessory: "none" },
+    model: input.model, fallbackModel: input.fallbackModel, department: input.department, effort: input.effort, permissionMode: input.permissionMode,
+    cwd: input.cwd,
+  });
+  const e = new Employee(loadEmployee(dir, o.employees.size, o.def), o.store);
+  e.setColleagues(colleaguesOf(o));
+  o.employees.set(e.cfg.id, e);
+  wire(e);
+  syncAgents(o);
+  logEvent(o, { kind: "hired", emp: e.cfg.id, by, data: {} });
+  if (o.layout.ensure([...o.employees.keys()])) broadcast({ type: "layout", office: o.def.id, layout: o.layout.doc }); // a new desk for the new hire
+  broadcast({ type: "roster", office: o.def.id, employees: roster(o) });
+  return e;
+}
+// Writes a changed config and puts it into effect (the end of every edit).
+async function saveEmployee(o: OfficeRt, e: Employee, cfg: EmployeeConfig) {
+  writeAgentFile(cfg);
+  await e.applyConfig(cfg);
+  syncAgents(o);
+  broadcast({ type: "roster", office: o.def.id, employees: roster(o) });
+}
+async function editEmployee(o: OfficeRt, e: Employee, patch: Change, _by: string): Promise<void> {
+  let cfg: EmployeeConfig = { ...e.cfg };
+  if (patch.prompt) cfg.systemPrompt = patch.prompt;
+  if (patch.role) cfg.role = patch.role;
+  if (patch.department) cfg.department = patch.department;
+  if (patch.model) cfg.model = pickModel(patch.model) ?? cfg.model;
+  if (patch.fallbackModel) cfg.fallbackModel = pickModel(patch.fallbackModel) ?? cfg.fallbackModel;
+  if (patch.capabilities) cfg = applyCapabilities(cfg, patch.capabilities);
+  await saveEmployee(o, e, cfg);
+}
+async function fireEmployee(o: OfficeRt, e: Employee, by: string): Promise<{ archived: string | null }> {
+  await e.dispose();
+  settleRuns(o, e.cfg.id, true);
+  logEvent(o, { kind: "fired", emp: e.cfg.id, empName: e.cfg.name, by, data: {} });
+  o.store.setMeta(e.cfg.id, "unread", 0);
+  // their unfinished tasks stay on the board, flagged so somebody else gets them
+  for (const k of o.board.tasks.filter((x) => x.owner === e.cfg.id && x.status !== "done")) o.board.updateTask(k.id, { status: "blocked", note: t("server.board.ownerLeft", { name: e.cfg.name }) }, "system");
+  o.employees.delete(e.cfg.id);
+  o.store.setSession(e.cfg.id, undefined);
+  o.store.deleteHistory(e.cfg.id);
+  const archived = e.cfg.dir ? archiveEmployeeDir(e.cfg.dir) : null;
+  // their recurring work stops with them (kept, switched off, so it can be handed to someone else)
+  const list = loadSchedules(o);
+  if (list.some((x) => x.owner === e.cfg.id && x.enabled)) saveSchedules(o, list.map((x) => (x.owner === e.cfg.id ? { ...x, enabled: false } : x)));
+  syncAgents(o);
+  broadcast({ type: "roster", office: o.def.id, employees: roster(o) });
+  return { archived };
+}
+
 r.post("/employees", (req: OReq, res) => {
   const o = officeOf(req);
   if (!o) return res.status(404).json({ error: t("server.notFound") });
@@ -1267,20 +2009,11 @@ r.post("/employees", (req: OReq, res) => {
   if (!name || !role) return res.status(400).json({ error: t("server.nameRoleRequired") });
   const look = typeof b.look === "object" && b.look ? b.look : undefined;
   const color = /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : "#56b6c2";
-  const dir = createEmployeeDir(o.def, {
-    name, role, color, prompt: prompt || t("server.defaultPrompt", { name, role }),
-    look: look ?? { skin: "#f1c9a5", hair: "#3b2a20", hairStyle: "short", top: color, bottom: "#2f3548", accessory: "none" },
+  const e = hireEmployee(o, {
+    name, role, color, prompt, look,
     model: pickModel(b.model), effort: pick(b.effort, EFFORTS), permissionMode: pick(b.permissionMode, PERMS),
     cwd: clean(b.cwd, 500) || undefined,
-  });
-  const e = new Employee(loadEmployee(dir, o.employees.size, o.def), o.store);
-  e.setColleagues(colleaguesOf(o));
-  o.employees.set(e.cfg.id, e);
-  wire(e);
-  syncAgents(o);
-  logEvent(o, { kind: "hired", emp: e.cfg.id, by: "user", data: {} });
-  if (o.layout.ensure([...o.employees.keys()])) broadcast({ type: "layout", office: o.def.id, layout: o.layout.doc }); // a new desk for the new hire
-  broadcast({ type: "roster", office: o.def.id, employees: roster(o) });
+  }, "user");
   res.json(publicInfo(e));
 });
 
@@ -1313,28 +2046,18 @@ r.put("/employees/:id", async (req: OReq, res) => {
   if (b.manager !== undefined) cfg.manager = !!b.manager;
   // one project manager per office: appointing a new one relieves the previous
   if (cfg.manager && !e.cfg.manager) for (const other of o.employees.values()) if (other !== e && other.cfg.manager) { const oc = { ...other.cfg, manager: false }; writeAgentFile(oc); await other.applyConfig(oc); }
-  writeAgentFile(cfg);
-  await e.applyConfig(cfg);
-  syncAgents(o);
-  broadcast({ type: "roster", office: o.def.id, employees: roster(o) });
+  if (b.department !== undefined) cfg.department = clean(b.department, 40) || undefined;
+  if (b.founder !== undefined) cfg.founder = !!b.founder || undefined;
+  // one HR employee per office, the same way as the project manager
+  if (cfg.founder && !e.cfg.founder) for (const other of o.employees.values()) if (other !== e && other.cfg.founder) { const oc = { ...other.cfg, founder: undefined }; writeAgentFile(oc); await other.applyConfig(oc); }
+  await saveEmployee(o, e, cfg);
   res.json(publicInfo(e));
 });
 
 r.delete("/employees/:id", async (req: OReq, res) => {
   const o = officeOf(req), e = empOf(req);
   if (!o || !e) return res.status(404).json({ error: t("server.notFound") });
-  await e.dispose();
-  settleRuns(o, e.cfg.id, true);
-  logEvent(o, { kind: "fired", emp: e.cfg.id, empName: e.cfg.name, by: "user", data: {} });
-  o.store.setMeta(e.cfg.id, "unread", 0);
-  // their unfinished tasks stay on the board, flagged so somebody else gets them
-  for (const k of o.board.tasks.filter((x) => x.owner === e.cfg.id && x.status !== "done")) o.board.updateTask(k.id, { status: "blocked", note: t("server.board.ownerLeft", { name: e.cfg.name }) }, "system");
-  o.employees.delete(e.cfg.id);
-  o.store.setSession(e.cfg.id, undefined);
-  o.store.deleteHistory(e.cfg.id);
-  const archived = e.cfg.dir ? archiveEmployeeDir(e.cfg.dir) : null;
-  syncAgents(o);
-  broadcast({ type: "roster", office: o.def.id, employees: roster(o) });
+  const { archived } = await fireEmployee(o, e, "user");
   res.json({ ok: true, archived });
 });
 
@@ -1623,6 +2346,8 @@ server.listen(settings.port, settings.host, () => {
   // work the last run left "doing" (or queued in memory) is put right before anything else starts
   for (const o of offices.values()) safe(`stuck tasks of ${o.def.id}`, () => reconcileAtStart(o))();
   setInterval(() => { for (const o of offices.values()) safe(`stuck check of ${o.def.id}`, () => checkStuck(o))(); }, STUCK_CHECK_MS).unref();
+  for (const o of offices.values()) safe(`tick of ${o.def.id}`, () => tick(o))();
+  setInterval(() => { for (const o of offices.values()) safe(`tick of ${o.def.id}`, () => tick(o))(); }, TICK_MS).unref();
   // boss messages still queued when the office last stopped go out now, instead of waiting for some later event
   for (const o of offices.values()) for (const e of o.employees.values()) if (e.queue.length) safe(`queued messages of ${e.cfg.id}`, () => e.poke())();
   if (process.env.PIXEL_OFFICE_OPEN === "1") {
@@ -1634,6 +2359,7 @@ server.listen(settings.port, settings.host, () => {
 async function shutdown(code = 0) {
   if (stopping) return;
   stopping = true;
+  try { caffeinate?.kill(); } catch {}
   setTimeout(() => { releaseLock(); process.exit(code); }, 10e3).unref(); // an interrupt that hangs must not keep the lock forever
   // "keep": a board task that was running stays "doing" instead of falling back to "todo". At the next start reconcileAtStart finds
   // it with nobody on it: by hand it goes back to "todo" (Start continues it in its own saved session), otherwise its owner

@@ -6,6 +6,11 @@ import { slug } from "./agents.js";
 import fs from "node:fs";
 import { writeFileAtomicSync } from "./fsutil.js";
 import { t } from "./runtime.js";
+import type { Proposal, teamStats } from "./org.js";
+import type { Capability } from "./capabilities.js";
+import type { Action } from "./approvals.js";
+import { lastCustomerId, windowOpen, type Thread } from "./inbox.js";
+import type { InsightsReport } from "./meta.js";
 
 export interface Colleagues {
   list(): Employee[];
@@ -19,9 +24,26 @@ export interface Colleagues {
   capBlock(): string | undefined; // past the office's daily cap: nothing is started by anyone but the boss
   gatewayUrl(self: Employee, id: string): string; // where an employee's session reaches an integration (the gateway adds the credentials)
   mcpUrl(self: Employee): string; // where an engine that is a separate program reaches this employee's office tools
+  // the founder (org.ts): proposals for Ahmed to decide (validated and stored by the office; a team is one group), the proposals
+  // so far, the team's numbers, the company goal and the capability catalogue
+  propose(by: Employee, p: unknown): Proposed;
+  proposeTeam(by: Employee, hires: unknown[]): Proposed;
+  goal(): string;
+  capabilities(): Capability[];
+  proposals(status?: Proposal["status"]): Proposal[];
+  stats(days: number): ReturnType<typeof teamStats>;
+  // the approval gate: anything that acts outside the office becomes a request Ahmed decides; the office runs it and reports back
+  request(self: Employee, r: RequestIn): { ok: true; id: number } | { ok: false; error: string };
+  myRequests(self: Employee, status?: Action["status"]): Action[];
+  inbox(): Thread[];
+  insights(days: number): Promise<InsightsReport>;
 }
 
-export const OFFICE_TOOLS = ["remember", "propose_idea", "list_ideas", "promote_idea", "review_idea", "edit_idea", "list_colleagues", "message_colleague", "raise_hand", "share_note", "read_notes", "edit_note", "delete_note", "list_tasks", "update_task", "assign_task", "start_task", "colleague_activity"].map((n) => `mcp__office__${n}`);
+export interface RequestIn { capability: string; kind: string; summary: string; preview: { text: string; images: string[] }; payload: unknown; at?: number }
+
+export type Proposed = { ok: true; ids: number[]; group?: number } | { ok: false; error: string };
+
+export const OFFICE_TOOLS = ["remember", "propose_idea", "list_ideas", "promote_idea", "review_idea", "edit_idea", "list_colleagues", "message_colleague", "raise_hand", "share_note", "read_notes", "edit_note", "delete_note", "list_tasks", "update_task", "assign_task", "start_task", "colleague_activity", "read_goal", "list_capabilities", "team_stats", "propose_team", "propose_hire", "propose_change", "propose_retire", "propose_manager", "list_proposals", "request_approval", "list_my_requests", "meta_publish", "meta_threads", "meta_reply", "meta_insights"].map((n) => `mcp__office__${n}`);
 
 const text = (s: string, isError = false) => ({ content: [{ type: "text" as const, text: s }], ...(isError ? { isError: true } : {}) });
 
@@ -53,7 +75,149 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
   };
   const taskLine = (k: Task) => `#${k.id} [${k.status}] ${k.title} — ${nameOf(k.owner)}${k.after?.length ? ` (${t("server.board.afterTag")} ${k.after.map((d) => "#" + d).join(", ")})` : ""}${k.notes.length ? ` (${t("server.board.lastNote")}: ${k.notes[k.notes.length - 1].text.slice(0, 160)})` : ""}`;
   const notManager = () => text(t("server.board.managerOnly"), true);
+  const notFounder = () => text(t("server.org.founderOnly"), true);
+  const proposed = (r: Proposed) => (r.ok ? text(r.group !== undefined ? t("server.org.proposedTeam", { ids: r.ids.map((x) => "#" + x).join(", "), group: r.group }) : t("server.org.proposed", { id: r.ids[0] })) : text(r.error, true));
+  const who = (name: string) => { const key = slug(name); return colleagues.list().find((e) => e.cfg.id === key || slug(e.cfg.name) === key)?.cfg.id ?? name; };
+  const proposalLine = (p: Proposal) => `#${p.id}${p.group !== undefined ? ` (team ${p.group})` : ""} [${p.status}] ${p.kind} — ${p.hire ? `${p.hire.name} (${p.hire.role}, ${p.hire.department})` : nameOf(p.target ?? "")} — ${p.reason.replace(/\s+/g, " ").slice(0, 200)}${p.result ? ` → ${p.result}` : ""}`;
+  const scheduleSchema = z.object({ when: z.string().describe(t("server.org.whenDesc")), title: z.string(), detail: z.string(), review: z.boolean().describe(t("server.org.reviewDesc")) });
+  const hireShape = {
+    name: z.string(), role: z.string(), department: z.string(),
+    prompt: z.string().describe(t("server.org.promptDesc")),
+    model: z.string().optional(), fallback_model: z.string().optional(),
+    permission_mode: z.enum(["default", "plan", "acceptEdits"]).optional(),
+    capabilities: z.array(z.string()).optional().describe(t("server.org.capsDesc")),
+    schedules: z.array(scheduleSchema).optional(),
+  };
+  type HireIn = { name: string; role: string; department: string; prompt: string; model?: string; fallback_model?: string; permission_mode?: string; capabilities?: string[]; schedules?: unknown[] };
+  const hireOf = (h: HireIn) => ({ name: h.name, role: h.role, department: h.department, prompt: h.prompt, model: h.model, fallbackModel: h.fallback_model, permissionMode: h.permission_mode, capabilities: h.capabilities, schedules: h.schedules });
+  const requested = (r: ReturnType<Colleagues["request"]>) => (r.ok ? text(t("server.actions.requested", { id: r.id })) : text(r.error, true));
+  const actionLine = (a: Action) => `#${a.id} [${a.status}] ${a.kind} — ${a.summary.replace(/\s+/g, " ").slice(0, 160)}${a.note ? ` — ${t("server.actions.noteTag")}: ${a.note}` : ""}${a.result ? ` → ${a.result.text}${a.result.links.length ? ` ${a.result.links.join(" ")}` : ""}` : ""}${a.error ? ` → ${a.error}` : ""}`;
+  const testTools = process.env.PIXEL_OFFICE_TEST_HANDLERS === "1" ? [
+    tool("test_echo", "test only", { text: z.string() }, async ({ text: s }) =>
+      requested(colleagues.request(self, { capability: "test", kind: "test.echo", summary: `echo ${s}`, preview: { text: s, images: [] }, payload: { text: s } }))),
+  ] : [];
+  const holds = (c: string) => !!self.cfg.capabilities?.includes(c);
+  // "YYYY-MM-DD HH:MM" in the Mac's local time → ms; undefined for no time; NaN for a bad one
+  const localTime = (v?: string) => {
+    if (!v?.trim()) return undefined;
+    const m = /^\s*(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})\s*$/.exec(v);
+    if (!m) return NaN;
+    const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]));
+    return d.getMonth() === Number(m[2]) - 1 && Number(m[4]) < 24 && Number(m[5]) < 60 ? d.getTime() : NaN;
+  };
+  // ---- Meta tools: listed only for an employee holding the capability; the office checks it again on every request ----
+  const metaTools = [
+    ...(holds("meta.publish") ? [tool("meta_publish", t("server.meta.publishDesc"), {
+      platforms: z.array(z.enum(["facebook", "instagram"])).min(1),
+      caption: z.string().describe(t("server.meta.captionDesc")),
+      captions: z.object({ facebook: z.string().optional(), instagram: z.string().optional() }).optional().describe(t("server.meta.captionsDesc")),
+      images: z.array(z.string()).optional().describe(t("server.meta.imagesDesc")),
+      at: z.string().optional().describe(t("server.meta.atDesc")),
+    }, async ({ platforms, caption, captions, images, at }) => {
+      const list = [...new Set(platforms)], files = images ?? [];
+      const cap = { facebook: captions?.facebook ?? caption, instagram: captions?.instagram ?? caption };
+      if (list.includes("instagram") && !files.length) return text(t("server.meta.igNeedsImage"), true);
+      if (files.length > 10) return text(t("server.meta.tooManyImages"), true);
+      if (list.includes("instagram") && cap.instagram.length > 2200) return text(t("server.meta.igCaptionLong"), true);
+      if (!list.some((p) => cap[p].trim()) && !files.length) return text(t("server.meta.empty"), true);
+      const when = localTime(at);
+      if (Number.isNaN(when)) return text(t("server.meta.badTime"), true);
+      const preview = list.map((p) => `${p === "facebook" ? "Facebook" : "Instagram"}:\n${cap[p]}`).join("\n\n");
+      const first = (cap.facebook || cap.instagram).replace(/\s+/g, " ").slice(0, 80);
+      return requested(colleagues.request(self, {
+        capability: "meta.publish", kind: "meta.publish", summary: t("server.meta.publishSummary", { platforms: list.map((p) => (p === "facebook" ? "Facebook" : "Instagram")).join(" + "), text: first }),
+        preview: { text: preview, images: files }, payload: { platforms: list, captions: Object.fromEntries(list.map((p) => [p, cap[p]])) }, ...(when !== undefined ? { at: when } : {}),
+      }));
+    })] : []),
+    ...(holds("meta.inbox") ? [
+      tool("meta_threads", t("server.meta.threadsDesc"), { status: z.enum(["open", "answered", "closed", "all"]).optional() }, async ({ status }) => {
+        const now = Date.now();
+        const list = colleagues.inbox().filter((x) => (status === "all" ? true : status ? x.status === status : x.status !== "closed")).sort((a, b) => b.updated - a.updated).slice(0, 30);
+        if (!list.length) return text(t("server.meta.noThreads"));
+        return text(list.map((x) => {
+          const left = x.channel === "messenger" || x.channel === "instagram_dm" ? (windowOpen(x, now) ? t("server.meta.windowLeft", { h: Math.max(0, Math.floor((x.lastCustomerAt + 24 * 3600e3 - now) / 3600e3)) }) : t("server.meta.windowClosed")) : "";
+          const msgs = x.messages.slice(-10).map((m) => `  ${m.from === "customer" ? x.customer.name : "Page"} (${new Date(m.at).toISOString().slice(0, 16).replace("T", " ")}): ${m.text.replace(/\s+/g, " ").slice(0, 500)}`);
+          return [`${x.id} [${x.status}] ${x.channel} — ${x.customer.name}${left ? ` — ${left}` : ""}`, ...msgs].join("\n");
+        }).join("\n\n"));
+      }),
+      tool("meta_reply", t("server.meta.replyDesc"), { thread: z.string().describe(t("server.meta.threadDesc")), text: z.string() }, async ({ thread, text: reply }) => {
+        const th = colleagues.inbox().find((x) => x.id === thread.trim());
+        if (!th) return text(t("server.meta.noThread", { thread }), true);
+        if (!reply.trim()) return text(t("server.meta.empty"), true);
+        const last = th.messages.slice(-5).map((m) => `${m.from === "customer" ? th.customer.name : "Page"}: ${m.text}`).join("\n");
+        return requested(colleagues.request(self, {
+          capability: "meta.inbox", kind: "meta.reply", summary: t("server.meta.replySummary", { name: th.customer.name, channel: th.channel }),
+          preview: { text: `${last}\n\n→ ${reply.trim()}`, images: [] }, payload: { thread: th.id, text: reply.trim(), basedOn: lastCustomerId(th) },
+        }));
+      }),
+    ] : []),
+    ...(holds("meta.insights") ? [tool("meta_insights", t("server.meta.insightsDesc"), { days: z.number().optional().describe(t("server.meta.daysDesc")) }, async ({ days }) => {
+      let r: InsightsReport;
+      try { r = await colleagues.insights(Math.min(30, Math.max(1, Math.round(days ?? 7)))); } catch (err) { return text((err as Error).message, true); }
+      const lines = r.posts.map((p) => `${p.date} [${p.platforms.join("+")}] "${p.caption}" — reach ${p.reach}, engagement ${p.engagement}, rate ${p.rate}%`);
+      return text([t("server.meta.insightsHead", { days: r.days }), ...(lines.length ? lines : [t("server.meta.noPosts")]), t("server.meta.followers", { facebook: r.followers.facebook, instagram: r.followers.instagram ?? "-" })].join("\n"));
+    })] : []),
+  ];
   return [
+      ...testTools,
+      ...metaTools,
+      // ---- the approval gate (everyone) ----
+      tool("request_approval", t("server.actions.requestDesc"), {
+        summary: z.string().describe(t("server.actions.summaryDesc")), details: z.string().describe(t("server.actions.detailsDesc")),
+        images: z.array(z.string()).optional().describe(t("server.actions.imagesDesc")),
+      }, async ({ summary, details, images }) =>
+        requested(colleagues.request(self, { capability: "manual", kind: "manual", summary, preview: { text: details, images: images ?? [] }, payload: {} }))),
+      tool("list_my_requests", t("server.actions.listDesc"), { status: z.enum(["pending", "approved", "rejected", "sent_back", "running", "done", "failed"]).optional() }, async ({ status }) => {
+        const list = colleagues.myRequests(self, status);
+        return text(list.length ? list.slice(-30).map(actionLine).join("\n") : t("server.actions.none"));
+      }),
+      // ---- the founder: only the office's founder (cfg.founder) may use these ----
+      tool("read_goal", t("server.org.goalDesc"), {}, async () => {
+        if (!self.cfg.founder) return notFounder();
+        return text(colleagues.goal() || t("server.org.noGoal"));
+      }),
+      tool("list_capabilities", t("server.org.listCapsDesc"), {}, async () => {
+        if (!self.cfg.founder) return notFounder();
+        return text(colleagues.capabilities().map((c) => `- ${c.id} — ${c.title}${c.external ? " [external]" : ""}${c.available ? "" : ` [NOT available: ${c.why ?? "not set up"}]`}: ${c.description}`).join("\n"));
+      }),
+      tool("team_stats", t("server.org.statsDesc"), { days: z.number().optional().describe(t("server.org.daysDesc")) }, async ({ days }) => {
+        if (!self.cfg.founder) return notFounder();
+        const st = colleagues.stats(Math.min(90, Math.max(1, Math.round(days ?? 7))));
+        return text(JSON.stringify({ ...st, members: st.members.map((m) => ({ ...m, lastActive: m.lastActive ? new Date(m.lastActive).toISOString().slice(0, 16) : null })) }, null, 1));
+      }),
+      tool("propose_team", t("server.org.teamDesc"), { reason: z.string().describe(t("server.org.reasonDesc")), hires: z.array(z.object(hireShape)).min(1).max(12) }, async ({ reason, hires }) => {
+        if (!self.cfg.founder) return notFounder();
+        return proposed(colleagues.proposeTeam(self, hires.map((h) => ({ kind: "hire", reason, hire: hireOf(h) }))));
+      }),
+      tool("propose_hire", t("server.org.hireDesc"), { ...hireShape, reason: z.string().describe(t("server.org.reasonDesc")) }, async (h) => {
+        if (!self.cfg.founder) return notFounder();
+        return proposed(colleagues.propose(self, { kind: "hire", reason: h.reason, hire: hireOf(h) }));
+      }),
+      tool("propose_change", t("server.org.changeDesc"), {
+        employee: z.string(), reason: z.string().describe(t("server.org.reasonDesc")),
+        change: z.object({
+          role: z.string().optional(), department: z.string().optional(), prompt: z.string().optional().describe(t("server.org.promptDesc")),
+          model: z.string().optional(), fallback_model: z.string().optional(),
+          capabilities: z.array(z.string()).optional().describe(t("server.org.capsDesc")), schedules: z.array(scheduleSchema).optional(),
+        }),
+      }, async ({ employee, reason, change }) => {
+        if (!self.cfg.founder) return notFounder();
+        const { fallback_model, ...rest } = change;
+        return proposed(colleagues.propose(self, { kind: "edit", reason, target: who(employee), change: { ...rest, ...(fallback_model !== undefined ? { fallbackModel: fallback_model } : {}) } }));
+      }),
+      tool("propose_retire", t("server.org.retireDesc"), { employee: z.string(), reason: z.string().describe(t("server.org.reasonDesc")) }, async ({ employee, reason }) => {
+        if (!self.cfg.founder) return notFounder();
+        return proposed(colleagues.propose(self, { kind: "retire", reason, target: who(employee) }));
+      }),
+      tool("propose_manager", t("server.org.managerDesc"), { employee: z.string(), reason: z.string().describe(t("server.org.reasonDesc")) }, async ({ employee, reason }) => {
+        if (!self.cfg.founder) return notFounder();
+        return proposed(colleagues.propose(self, { kind: "appoint_manager", reason, target: who(employee) }));
+      }),
+      tool("list_proposals", t("server.org.listDesc"), { status: z.enum(["pending", "approved", "rejected"]).optional() }, async ({ status }) => {
+        if (!self.cfg.founder) return notFounder();
+        const list = colleagues.proposals(status);
+        return text(list.length ? list.slice(-50).map(proposalLine).join("\n") : t("server.org.none"));
+      }),
       tool("list_colleagues", t("server.office.listDesc"), {}, async () => {
         const rows = others().map((e) => `- ${e.cfg.name} (${e.cfg.role}) — ${e.status}`);
         return text(rows.length ? rows.join("\n") : t("server.office.none"));

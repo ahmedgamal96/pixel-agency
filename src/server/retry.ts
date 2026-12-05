@@ -20,7 +20,7 @@ const TRANSIENT = new RegExp([
 ].join("|"), "i");
 
 // Looks passing but is not: a quota or a bill that a few minutes will not fix, a request the provider will never take.
-const PERMANENT = /insufficient_quota|quota exceeded for .*per ?day|per day|daily limit|billing|credit balance|payment|usage limit|hit your limit|limit will reset|context.{0,20}(length|window)|too long|invalid_request|model .*not (found|supported)/i;
+const PERMANENT = /insufficient_quota|quota exceeded for .*per ?day|per day|daily limit|billing|credit balance|payment|usage limit|hit your limit|limit will reset|(hour|weekly|session|opus|sonnet) limit reached|context.{0,20}(length|window)|too long|invalid_request|model .*not (found|supported)/i;
 
 export function isTransient(error: string | undefined): boolean {
   if (!error) return false;

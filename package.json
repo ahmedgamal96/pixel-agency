@@ -1,5 +1,5 @@
 {
-  "name": "pixel-office",
+  "name": "pixel-agency",
   "version": "0.1.0",
   "description": "A pixel-art office for your Claude agents: hire AI employees, give them jobs, teach them things they never forget.",
   "license": "MIT",
@@ -27,7 +27,9 @@
     "start": "node bin/pixel-office.js",
     "dev": "tsx src/server/index.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node scripts/test-retry.mjs && node scripts/test-archive.mjs && node scripts/test-digest.mjs && node scripts/test-progress.mjs && node scripts/test-layout.mjs && node scripts/test-market.mjs && node scripts/test-integrations.mjs && node scripts/test-skills.mjs"
+    "meta:check": "node dist/server/meta.js --check",
+    "test": "npm run build && node scripts/test-retry.mjs && node scripts/test-archive.mjs && node scripts/test-digest.mjs && node scripts/test-progress.mjs && node scripts/test-layout.mjs && node scripts/test-market.mjs && node scripts/test-integrations.mjs && node scripts/test-skills.mjs && node scripts/test-fallback.mjs && node scripts/test-schedules.mjs && node scripts/test-telegram.mjs && node scripts/test-org.mjs && node scripts/test-meta.mjs && node scripts/test-approvals.mjs && node scripts/test-inbox.mjs",
+    "bot": "node dist/telegram/bot.js"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.283",

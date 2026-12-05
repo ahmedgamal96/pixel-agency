@@ -20,8 +20,11 @@ import { runCodexTurn, skillsIndex, skillFile, type CodexItem } from "./codex.js
 import { runGeminiTurn, type GeminiEvent } from "./gemini.js";
 import { costOf } from "./prices.js";
 import { statusDigest } from "./digest.js";
-import { engineOf, geminiKey, openrouterCatalog, openrouterCostOf, openrouterEnv, openrouterSlug, markAuthFailed, AUTH_ERROR, type Engine } from "./providers.js";
+import { engineOf, activeModels, geminiKey, openrouterCatalog, openrouterCostOf, openrouterEnv, openrouterSlug, markAuthFailed, AUTH_ERROR, type Engine } from "./providers.js";
 import { isTransient, retryDelay, RETRY_DELAYS_MS } from "./retry.js";
+import { isUsageLimit, decideFallback, defaultFallback } from "./fallback.js";
+import type { Board } from "./board.js";
+import { getQuota } from "./quota.js";
 import { listSkills, listProjectSkills } from "./agents.js";
 import { claudeSession, readOnlySession } from "./integrations.js";
 import { fromClaudeRateLimit, fromClaudeUsage, fromCodexThread, claudeUsageDue } from "./quota.js";
@@ -41,6 +44,7 @@ export interface EmployeeConfig {
   permissionMode?: PermissionMode;
   allowedTools?: string[];
   model?: string;
+  fallbackModel?: string; // where a board task moves when the plan of `model` is used up (fallback.ts)
   settingSources?: Array<"user" | "project" | "local">;
   memoryFile?: string;
   pluginDir?: string;
@@ -49,6 +53,10 @@ export interface EmployeeConfig {
   refreshHours?: number;
   effort?: "low" | "medium" | "high" | "xhigh" | "max";
   hired?: string;
+  department?: string; // the agency department (الإدارة, HR, المحتوى, الردود, الإعلانات, السيلز…); free text
+  founder?: boolean;   // the founder: designs the team and proposes hires, changes and retirements (one per office)
+  founderFromHr?: boolean; // read from an old `hr: true` file (not written: the file is written back as `founder: true`)
+  capabilities?: string[]; // ids from the capability catalogue (capabilities.ts) the employee was given
   manager?: boolean; // project manager: sees everybody's activity and assigns tasks
   worktree?: boolean; // works in a private git worktree (branch po/<id>) so parallel code changes cannot collide
   baseCwd?: string;   // the configured working folder; `cwd` is the worktree inside it when `worktree` is on
@@ -199,7 +207,9 @@ export class Employee extends EventEmitter {
   private preamble = ""; // told to the model with the next chat message (e.g. "the meeting is over")
 
   private q?: Query;
+  private claudeLimitRejected = false;
   private cx?: { kill: () => void };  // the Codex engine: one process per turn, present while its loop runs
+  private parked = false;              // the turn that ends now parked its task on a usage limit (no "session error" block)
   private runningFor?: string;        // the session the running process belongs to: "chat", "task:<id>" or "side"
   private plain = new WeakMap<SDKUserMessage, { text: string; files: string[] }>(); // what a message is for an engine that takes text and image files
   private gmInstr = new Map<string, string>(); // Gemini: the instructions a session last saw (hash), so they are resent only when changed
@@ -266,7 +276,13 @@ export class Employee extends EventEmitter {
     return [...this.pending.values()].map((p) => p.request);
   }
 
-  get engine(): Engine { return engineOf(this.cfg.model); }
+  // The model the next or running turn uses: a board task a plan usage limit moved keeps its own model, all else the employee's.
+  get activeModel(): string | undefined {
+    const key = this.runningFor ?? (this.taskId !== undefined ? `task:${this.taskId}` : undefined);
+    const id = taskOf(key);
+    return (id !== undefined ? this.colleagues?.board().tasks.find((x) => x.id === id)?.model : undefined) ?? this.cfg.model;
+  }
+  get engine(): Engine { return engineOf(this.activeModel); }
   private get running() { return !!this.q || !!this.cx; }
   get busy() { return this.status === "working" || this.status === "waiting"; }
   get currentTask() { return this.taskId; }
@@ -935,6 +951,7 @@ export class Employee extends EventEmitter {
   // Starts a process for one session (`key`): "chat", "task:<id>" or "side".
   private start(key: string) {
     this.runningFor = key;
+    this.claudeLimitRejected = false;
     if (this.carry.length) this.inbox.unshift(...this.carry.splice(0));
     const gen = this.generation;
     if (this.engine === "codex") { void this.runCodex(gen, key); return; }
@@ -963,7 +980,7 @@ export class Employee extends EventEmitter {
         // summarize in place long before the model's own limit: on a 1M-token model a chat otherwise grows until every step re-reads a book
         // one memory, the one the boss sees on the profile page: Claude Code's own hidden per-folder memory would be a second place to look
         settings: { autoMemoryEnabled: false, ...(compactAt ? { autoCompactWindow: compactAt } : {}), ...(this.cfg.connectorsOff?.length ? { deniedMcpServers: this.cfg.connectorsOff.map((serverName) => ({ serverName })) } : {}) },
-        env: compactAt || viaOpenRouter ? { ...process.env, ...(compactAt ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(compactAt) } : {}), ...(viaOpenRouter ? openrouterEnv(this.cfg.model!) : {}) } : undefined,
+        env: compactAt || viaOpenRouter ? { ...process.env, ...(compactAt ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(compactAt) } : {}), ...(viaOpenRouter ? openrouterEnv(this.activeModel!) : {}) } : undefined,
         // compaction summarizes everything, the newest boss message included: it is handed back word for word right after the summary
         hooks: { SessionStart: [{ matcher: "compact", hooks: [async () => this.afterCompact()] }] },
         title: taskId !== undefined ? `${this.cfg.name} — #${taskId} ${task?.title ?? ""}`.slice(0, 120) : `${this.cfg.name} — ${this.cfg.role}`,
@@ -972,7 +989,7 @@ export class Employee extends EventEmitter {
         allowedTools: [...(this.cfg.allowedTools ?? []), ...OFFICE_TOOLS, ...integ.allowed],
         disallowedTools: integ.denied.length ? integ.denied : undefined,
         mcpServers: this.colleagues || Object.keys(integ.servers).length ? { ...(this.colleagues ? { office: officeServer(this, this.colleagues) } : {}), ...integ.servers } : undefined,
-        model: viaOpenRouter ? openrouterSlug(this.cfg.model!) : this.cfg.model,
+        model: viaOpenRouter ? openrouterSlug(this.activeModel!) : this.activeModel,
         // effort is a Claude setting; other models behind OpenRouter may reject it
         effort: viaOpenRouter ? undefined : this.cfg.effort,
         settingSources: this.cfg.settingSources ?? ["project"],
@@ -1004,11 +1021,19 @@ export class Employee extends EventEmitter {
     } catch (err) {
       if (this.generation !== gen) return;
       this.flushStream();
-      if (this.retryLater(key, (err as Error)?.message ?? String(err))) return;
+      const message = (err as Error)?.message ?? String(err);
+      const msg = this.claudeLimitRejected ? `Claude subscription usage limit: ${message}` : message;
+      this.claudeLimitRejected = false;
+      // a plan limit the SDK throws instead of reporting as a result: switch or park the task like on the result path
+      const limitHit = taskOf(key) !== undefined && isUsageLimit(msg);
+      if (limitHit && this.onUsageLimit(key, msg)) return;
+      if (!limitHit && this.retryLater(key, msg)) return;
       this.rejectPending(t("server.sessionError"));
-      this.push({ role: "system", text: t("server.error", { message: (err as Error).message }), ts: Date.now() });
+      const parked = limitHit && this.parked;
+      this.parked = false;
+      if (!parked) this.push({ role: "system", text: t("server.error", { message: msg }), ts: Date.now() });
       this.closeTurn(this.turnTexts.join("\n\n"));
-      this.setStatus("error");
+      this.setStatus(parked ? "idle" : "error");
       setTimeout(() => this.afterTurn(), 0); // what waited for this turn is not stuck behind the error
     } finally {
       if (this.generation === gen) {
@@ -1062,11 +1087,12 @@ export class Employee extends EventEmitter {
       }
       case "rate_limit_event":
         if (this.engine !== "claude") break; // OpenRouter's limits are not the Claude plan's
+        this.claudeLimitRejected = m.rate_limit_info.status === "rejected";
         fromClaudeRateLimit(m.rate_limit_info as unknown as Record<string, unknown>);
         break;
       case "result": {
         // a running total for the session either way; through OpenRouter counted with OpenRouter's prices
-        const total = this.engine === "openrouter" ? openrouterCostOf(m.modelUsage, openrouterSlug(this.cfg.model!)) : Number(m.total_cost_usd) || 0;
+        const total = this.engine === "openrouter" ? openrouterCostOf(m.modelUsage, openrouterSlug(this.activeModel!)) : Number(m.total_cost_usd) || 0;
         if (this.procFirst && total < this.procPrev) this.procPrev = 0; // this transcript did not carry its earlier total
         this.procFirst = false;
         const delta = Math.max(0, total - this.procPrev);
@@ -1082,10 +1108,12 @@ export class Employee extends EventEmitter {
         // an API error (overloaded, 429, model not found) can end a turn as "success" with is_error: in a task session it is
         // worth a retry when it passes, and blocks the task when it does not
         const detail = m.subtype === "success" ? (taskOf(key) !== undefined && m.is_error ? m.result || "error" : undefined)
-          : "errors" in m && Array.isArray(m.errors) ? m.errors.join("; ") : m.subtype;
+          : "errors" in m && Array.isArray(m.errors) ? m.errors.join("; ") || m.subtype : m.subtype;
+        const failure = detail && this.claudeLimitRejected ? `Claude subscription usage limit: ${detail}` : detail;
+        this.claudeLimitRejected = false;
         // more turns queued inside the CLI follow without further input: the employee is not free yet
         const more = (m.queued_turn_count ?? 0) > 0 && !this.interrupting;
-        this.endTurn(detail, m.duration_ms, !!detail && /No conversation found/i.test(detail), more);
+        this.endTurn(failure, m.duration_ms, !!detail && /No conversation found/i.test(detail), more);
         break;
       }
     }
@@ -1118,6 +1146,8 @@ export class Employee extends EventEmitter {
       this.recoverSession(key!);
       return;
     }
+    const limitHit = !!detail && !wasInterrupted && taskOf(key) !== undefined && isUsageLimit(detail);
+    if (limitHit && this.onUsageLimit(key!, detail!)) return;
     const turn = this.turnTexts.join("\n\n");
     if (taskOf(key) !== undefined && this.taskTurnHasBoss) {
       this.taskTurnHasBoss = false;
@@ -1130,10 +1160,40 @@ export class Employee extends EventEmitter {
     if (!detail) this.recovered = false;
     else if (!wasInterrupted) this.push({ role: "system", text: t("server.turnError", { detail }), ts: Date.now() });
     if (wasInterrupted) return; // interrupt() does the rest
-    if (detail) this.blockTaskOnError(key, detail);
+    if (detail && !(limitHit && this.parked)) this.blockTaskOnError(key, detail);
+    this.parked = false;
     this.emit("result", { cost: this.cost, durationMs, context: this.context });
     this.applyPending();
     if (this.pending.size === 0) this.settle();
+  }
+
+  // A task turn hit the plan's usage limit. Either the task moves to the other model (a new session there, with a recap in
+  // front of what it had not answered; true = the turn goes on), or it is parked until the earliest reset (false: the turn
+  // ends as usual, and the office tick starts the task again at that time).
+  private onUsageLimit(key: string, detail: string): boolean {
+    const id = taskOf(key)!;
+    const board = this.colleagues?.board();
+    const k = board?.tasks.find((x) => x.id === id);
+    if (!board || !k || k.status !== "doing" || k.owner !== this.cfg.id) return false;
+    const now = Date.now();
+    const primary = this.cfg.model ?? "";
+    const from = this.activeModel ?? primary;
+    const d = decideFallback({ current: from, primary, fallback: this.cfg.fallbackModel ?? defaultFallback(primary, activeModels()), quota: getQuota(), now, switches: k.switches ?? 0 });
+    if (d.kind === "wait") { this.parkTask(board, k.id, d.until); this.parked = true; return false; }
+    const replay = this.unanswered.slice();
+    this.stopQuery(true);
+    board.markTask(k.id, { model: d.model, switches: (k.switches ?? 0) + 1, session: null });
+    this.push({ role: "system", text: tt("server.fallback.switched", "The plan of {from} is used up ({detail}). The task goes on with {to}.", { from, to: d.model, detail: clip(detail.replace(/\s+/g, " "), 160) }), ts: now });
+    this.unanswered = this.leadWith(this.taskRecap(k.id), replay);
+    for (const msg of this.unanswered) this.enqueue(msg);
+    this.start(key);
+    return true;
+  }
+
+  private parkTask(board: Board, id: number, until: number) {
+    const time = new Date(until).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+    board.updateTask(id, { status: "blocked", note: tt("server.fallback.waiting", "Both plans are used up. The task starts again by itself at {time}.", { time }) }, "system");
+    board.markTask(id, { limitWaitUntil: until });
   }
 
   // A task turn that ended on an error no retry will fix (max turns, context full, unknown model, bad key): the task is
@@ -1154,7 +1214,7 @@ export class Employee extends EventEmitter {
     const task = taskOf(key);
     const kind: CostKind = this.meetingTurn ? "meeting" : key === "side" ? "refresh"
       : task !== undefined ? (this.colleagues?.board().tasks.find((x) => x.id === task)?.kind === "discovery" ? "discovery" : "task") : "chat";
-    const spend: Spend = { cost: s.cost, kind, ...(task !== undefined ? { task } : {}), model: this.model ?? this.cfg.model ?? "", engine: this.engine, ...(s.tokens ? { tokens: s.tokens } : {}) };
+    const spend: Spend = { cost: s.cost, kind, ...(task !== undefined ? { task } : {}), model: this.model ?? this.activeModel ?? "", engine: this.engine, ...(s.tokens ? { tokens: s.tokens } : {}) };
     this.emit("spend", spend);
   }
 
@@ -1192,7 +1252,7 @@ export class Employee extends EventEmitter {
         const started = Date.now();
         const fixedInteg = this.colleagues ? readOnlySession(this.cfg.integrations, (id) => this.colleagues!.gatewayUrl(this, id)) : [];
         const run = runCodexTurn({
-          cwd: this.cfg.cwd, prompt: prompt || "-", model: this.cfg.model!, effort: this.cfg.effort, thread, persist: key !== "side", images: files,
+          cwd: this.cfg.cwd, prompt: prompt || "-", model: this.activeModel!, effort: this.cfg.effort, thread, persist: key !== "side", images: files,
           extraMcp: fixedInteg,
           instructions: this.buildPrompt() + this.codexExtras(),
           sandbox: this.meetingTurn || mode === "plan" ? "read-only" : mode === "bypassPermissions" ? "full" : "workspace-write",
@@ -1201,7 +1261,7 @@ export class Employee extends EventEmitter {
         }, {
           onThread: (id) => {
             if (this.generation !== gen) return;
-            this.model = this.cfg.model;
+            this.model = this.activeModel;
             if (taskId !== undefined) this.colleagues?.board().markTask(taskId, { session: id });
             else if (key === "chat") { this.sessionId = id; this.store.setSession(this.cfg.id, id); }
           },
@@ -1226,7 +1286,7 @@ export class Employee extends EventEmitter {
           const seen = this.store.getMeta<Record<string, [number, number, number]>>(this.cfg.id, "threadTokens") ?? {};
           const [pi, po, pc] = key !== "side" && seen[tk] && seen[tk][0] <= res.inputTokens ? seen[tk] : [0, 0, 0];
           const tokens = { input: res.inputTokens - pi, output: Math.max(0, res.outputTokens - po), cached: Math.max(0, res.cachedTokens - pc) };
-          const estimate = costOf("codex", this.model ?? this.cfg.model ?? "", tokens);
+          const estimate = costOf("codex", this.model ?? this.activeModel ?? "", tokens);
           this.cost += estimate;
           this.store.setMeta(this.cfg.id, "cost", this.cost);
           this.turnSpend = { cost: estimate, tokens };
@@ -1280,7 +1340,7 @@ export class Employee extends EventEmitter {
         let said = "";
         const flush = () => { if (said.trim()) { this.emit("chunk_end"); this.push({ role: "assistant", text: said, ts: Date.now() }); } said = ""; };
         const run = runGeminiTurn({
-          cwd: this.cfg.cwd, prompt, model: this.cfg.model!, apiKey, session, images: files,
+          cwd: this.cfg.cwd, prompt, model: this.activeModel!, apiKey, session, images: files,
           // headless Gemini cannot stop and ask: what would need a yes is refused, except in "bypass" (yolo)
           approval: this.meetingTurn || mode === "plan" ? "plan" : mode === "bypassPermissions" ? "yolo" : "auto_edit",
           includeDirs: this.cfg.dir ? [this.cfg.dir] : [],
@@ -1291,7 +1351,7 @@ export class Employee extends EventEmitter {
           onSession: (id) => {
             if (this.generation !== gen) return;
             sid = id;
-            this.model = this.cfg.model;
+            this.model = this.activeModel;
             if (taskId !== undefined) this.colleagues?.board().markTask(taskId, { session: id });
             else if (key === "chat") { this.sessionId = id; this.store.setSession(this.cfg.id, id); }
           },
@@ -1308,7 +1368,7 @@ export class Employee extends EventEmitter {
           this.context = Math.round(res.inputTokens / Math.max(1, res.calls));
           const tokens = { input: res.inputTokens, output: res.outputTokens, cached: res.cachedTokens };
           // billed on the user's API key: an estimate from the price table, so the daily spend cap stops Gemini too
-          const estimate = costOf("gemini", this.model ?? this.cfg.model ?? "", tokens);
+          const estimate = costOf("gemini", this.model ?? this.activeModel ?? "", tokens);
           this.cost += estimate;
           this.store.setMeta(this.cfg.id, "cost", this.cost);
           this.turnSpend = { cost: estimate, tokens };

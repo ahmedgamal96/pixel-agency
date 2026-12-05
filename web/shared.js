@@ -15,6 +15,7 @@ function t(key, vars = {}) {
   const s = typeof v === "string" ? v : key;
   return s.replace(/\{(\w+)\}/g, (_, k) => (k in vars ? String(vars[k]) : k in GLOBAL_VARS ? GLOBAL_VARS[k] : `{${k}}`));
 }
+const RTL_LOCALES = ["ar"];
 function applyI18n(root = document) {
   root.querySelectorAll("[data-i18n]").forEach((el) => { el.innerHTML = t(el.dataset.i18n); });
   root.querySelectorAll("[data-i18n-ph]").forEach((el) => { el.placeholder = t(el.dataset.i18nPh); });
@@ -22,6 +23,7 @@ function applyI18n(root = document) {
   root.querySelectorAll("[data-i18n-title]").forEach((el) => { el.title = t(el.dataset.i18nTitle); });
   root.querySelectorAll("[data-i18n-tip]").forEach((el) => { el.dataset.tip = t(el.dataset.i18nTip); });
   document.documentElement.lang = PO.locale;
+  document.documentElement.dir = RTL_LOCALES.includes(PO.locale) ? "rtl" : "ltr";
 }
 applyI18n();
 
@@ -159,7 +161,7 @@ function daysSince(iso) {
   return d < 0 ? 0 : d;
 }
 
-const LOCALE_TAG = PO.locale === "tr" ? "tr-TR" : "en-US";
+const LOCALE_TAG = PO.locale === "tr" ? "tr-TR" : PO.locale === "ar" ? "ar-EG-u-nu-latn" : "en-US";
 function fmtDate(ts) {
   if (!ts) return "—";
   return new Date(ts).toLocaleString(LOCALE_TAG, { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
