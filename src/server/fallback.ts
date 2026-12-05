@@ -1,0 +1,36 @@
+import type { Quota, Window } from "./quota.js";
+import { engineOf, type Engine } from "./providers.js";
+import { isTransient } from "./retry.js";
+
+// When a board task's engine says the plan's usage limit is used up, the task either moves to the employee's other model
+// (Claude ↔ Codex by default) or waits for the earliest reset. Pure: the caller brings the quota and the clock.
+
+export const MAX_SWITCHES = 2; // per task; after that the task waits instead of ping-ponging between engines
+export const UNKNOWN_RESET_WAIT_MS = 30 * 60e3; // both out and no reset time known
+
+export type FallbackDecision = { kind: "switch"; model: string } | { kind: "wait"; until: number };
+
+const USAGE_LIMIT = /hit your (usage )?limit|usage limit|limit will reset/i;
+
+export function isUsageLimit(detail: string | undefined): boolean {
+  if (!detail || isTransient(detail)) return false;
+  return USAGE_LIMIT.test(detail);
+}
+
+const windowsOf = (engine: Engine, quota: Quota): Array<Window | null> =>
+  engine === "claude" ? [quota.claude?.fiveHour ?? null, quota.claude?.week ?? null]
+  : engine === "codex" ? [quota.codex?.primary ?? null, quota.codex?.secondary ?? null]
+  : [];
+
+const full = (w: Window | null, now: number): w is Window => !!w && w.pct >= 100 && w.resetsAt > now;
+
+export function engineExhausted(engine: Engine, quota: Quota, now: number): boolean {
+  return windowsOf(engine, quota).some((w) => full(w, now));
+}
+
+export function decideFallback(i: { current: string; primary: string; fallback?: string; quota: Quota; now: number; switches: number }): FallbackDecision {
+  const other = i.current === i.primary ? i.fallback : i.primary;
+  if (i.switches < MAX_SWITCHES && other && !engineExhausted(engineOf(other), i.quota, i.now)) return { kind: "switch", model: other };
+  const resets = (["claude", "codex"] as const).flatMap((e) => windowsOf(e, i.quota)).filter((w) => full(w, i.now)).map((w) => w.resetsAt);
+  return { kind: "wait", until: resets.length ? Math.min(...resets) : i.now + UNKNOWN_RESET_WAIT_MS };
+}
