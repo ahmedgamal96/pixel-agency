@@ -1,0 +1,101 @@
+// The Telegram bot: report texts, approval buttons, the chat-id guard. Fake office and Telegram clients record every call;
+// nothing real is called. Runs against dist/ (npm run build).
+import assert from "node:assert/strict";
+import path from "node:path";
+
+const dist = path.resolve(import.meta.dirname, "..", "dist", "telegram");
+const { morningReport, eveningReport, reviewCard, problemCard, ALREADY_CLOSED } = await import(path.join(dist, "format.js"));
+const { handleUpdate } = await import(path.join(dist, "bot.js"));
+
+const now = new Date(2026, 11, 5, 9, 0).getTime(), H = 3600e3;
+const hhmm = (ms) => { const d = new Date(ms); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
+const employees = [{ id: "sara", name: "Sara" }, { id: "omar", name: "Omar" }];
+const task = (id, owner, status, title, updated = now) => ({ id, owner, status, title, detail: "", createdBy: "user", created: now - 5 * H, updated, notes: [{ ts: updated, by: owner, text: `note ${id}` }] });
+const board = { tasks: [task(1, "sara", "todo", "Write ad copy"), task(2, "sara", "doing", "Design banner"), task(3, "omar", "done", "Old work", now - 30 * H), task(4, "omar", "review", "Reply to client", now - H), task(5, "omar", "blocked", "Fix pixel", now - 2 * H)] };
+const quota = { claude: { fiveHour: { pct: 42, resetsAt: now + 2 * H }, week: null, updated: now }, codex: { primary: { pct: 10, resetsAt: now + 3 * H }, secondary: null, updated: now } };
+
+// morning: each employee's open work, and both plans' usage with reset time
+const m = morningReport(board, quota, employees);
+for (const s of ["Sara", "Write ad copy", "Design banner", "42%", hhmm(now + 2 * H), "10%", hhmm(now + 3 * H)]) assert.ok(m.includes(s), `morning has ${s}`);
+assert.ok(!m.includes("Old work"));
+// evening: what moved to done / review / blocked since `since`
+const ev = eveningReport(board, quota, employees, now - 3 * H);
+for (const s of ["Reply to client", "Fix pixel"]) assert.ok(ev.includes(s), `evening has ${s}`);
+for (const s of ["Old work", "Write ad copy"]) assert.ok(!ev.includes(s), `evening lacks ${s}`);
+// review card: exactly three buttons
+const card = reviewCard(task(7, "omar", "review", "Post the reel"), "Omar");
+assert.ok(card.text.includes("Post the reel") && card.text.includes("Omar"));
+assert.deepEqual(card.buttons.map((b) => b.data), ["ap:7", "rj:7", "sb:7"]);
+assert.ok(problemCard(task(5, "omar", "blocked", "Fix pixel"), quota).includes("Fix pixel"));
+assert.ok(problemCard(null, quota).length > 0);
+console.log("telegram format ok");
+
+// ---- handleUpdate with recording fakes ----
+function fakes(tasks) {
+  const calls = { office: [], tg: [] };
+  const rec = (who, name, ret) => (...a) => { calls[who].push([name, ...a]); return Promise.resolve(typeof ret === "function" ? ret(...a) : ret); };
+  const office = {
+    employees: rec("office", "employees", employees),
+    board: rec("office", "board", () => ({ tasks })),
+    quota: rec("office", "quota", quota),
+    addTask: rec("office", "addTask", (b) => ({ id: 9, ...b, status: "todo" })),
+    startTask: rec("office", "startTask", {}),
+    updateTask: rec("office", "updateTask", (id, p) => { const k = tasks.find((x) => x.id === id); if (k && p.status) k.status = p.status; return k; }),
+  };
+  const tg = { send: rec("tg", "send", { message_id: 1 }), edit: rec("tg", "edit", {}), answer: rec("tg", "answer", {}) };
+  return { calls, deps: { office, tg, chatId: "42", now: () => new Date(now) } };
+}
+const cb = (data, chat = 42) => ({ update_id: 1, callback_query: { id: "cq1", data, from: { id: chat }, message: { message_id: 55, chat: { id: chat } } } });
+const msg = (text, chat = 42) => ({ update_id: 2, message: { message_id: 3, text, chat: { id: chat }, from: { id: chat } } });
+const named = (list, name) => list.filter((c) => c[0] === name);
+
+// Review Focus 4: another chat -> nothing at all
+{
+  const { calls, deps } = fakes([task(7, "omar", "review", "Post")]);
+  await handleUpdate(cb("ap:7", 999), deps);
+  await handleUpdate(msg("/task sara Hello", 999), deps);
+  assert.equal(calls.office.length, 0);
+  assert.equal(calls.tg.length, 0);
+}
+// approve a task in review -> done, card edited
+{
+  const tasks = [task(7, "omar", "review", "Post")];
+  const { calls, deps } = fakes(tasks);
+  await handleUpdate(cb("ap:7"), deps);
+  assert.deepEqual(named(calls.office, "updateTask").map((c) => [c[1], c[2].status]), [[7, "done"]]);
+  assert.equal(named(calls.tg, "edit").length, 1);
+  assert.equal(named(calls.tg, "edit")[0][1], 55);
+}
+// Review Focus 5: approve a task already done -> no change, "already closed"
+{
+  const { calls, deps } = fakes([task(7, "omar", "done", "Post")]);
+  await handleUpdate(cb("ap:7"), deps);
+  assert.equal(named(calls.office, "updateTask").length, 0);
+  assert.ok(calls.tg.some((c) => c.some((x) => typeof x === "string" && x.includes(ALREADY_CLOSED))));
+}
+// send back: the next text is the note, then the task starts again
+{
+  const tasks = [task(7, "omar", "review", "Post")];
+  const { calls, deps } = fakes(tasks);
+  await handleUpdate(cb("sb:7"), deps);
+  await handleUpdate(msg("Make it shorter"), deps);
+  const up = named(calls.office, "updateTask");
+  assert.equal(up.length, 1);
+  assert.deepEqual([up[0][1], up[0][2]], [7, { status: "todo", note: "Make it shorter" }]);
+  assert.deepEqual(named(calls.office, "startTask").map((c) => c[1]), [7]);
+  const order = calls.office.map((c) => c[0]).filter((n) => n === "updateTask" || n === "startTask");
+  assert.deepEqual(order, ["updateTask", "startTask"]);
+}
+// /task: a review task for a known employee, started; an unknown id lists the ids
+{
+  const { calls, deps } = fakes([]);
+  await handleUpdate(msg("/task sara Write the weekly post"), deps);
+  assert.deepEqual(named(calls.office, "addTask")[0][1], { owner: "sara", title: "Write the weekly post", review: true });
+  assert.deepEqual(named(calls.office, "startTask").map((c) => c[1]), [9]);
+  const f2 = fakes([]);
+  await handleUpdate(msg("/task nobody Hi"), f2.deps);
+  assert.equal(named(f2.calls.office, "addTask").length, 0);
+  const said = named(f2.calls.tg, "send").map((c) => c[1]).join("\n");
+  assert.ok(said.includes("sara") && said.includes("omar"));
+}
+console.log("telegram ok");
