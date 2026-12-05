@@ -40,5 +40,6 @@ export function metaCapabilities(ready: boolean): Capability[] {
   const why = ready ? {} : { why: "~/.pixel-office/meta.json is missing or has no pageId / pageToken (docs/AGENCY.md §10, then npm run meta:check)" };
   return [
     { id: "meta.publish", title: "النشر على فيسبوك وإنستجرام", description: "Publish posts (text, one image or a carousel) to the Facebook Page and Instagram, now or at a set time, each one after Ahmed approves it.", external: true, available: ready, ...why },
+    { id: "meta.inbox", title: "الرسايل والكومنتات على فيسبوك وإنستجرام", description: "Read Messenger and Instagram DMs and the comments on the office's posts, and answer them, each answer after Ahmed approves it. Give it to one employee: that one gets a task when customers write.", external: true, available: ready, ...why },
   ];
 }

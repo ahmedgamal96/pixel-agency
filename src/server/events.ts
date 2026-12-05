@@ -7,7 +7,7 @@ export type EventKind =
   | "idea_new" | "idea_promoted" | "idea_edited" | "pm_woken" | "discovery_start" | "discovery_end"
   | "mode_change" | "cap_reached" | "cap_changed"
   | "emp_error" | "emp_sick" | "emp_retry" | "ask" | "question"
-  | "meeting_start" | "meeting_end" | "hired" | "fired" | "server_start" | "run_end" | "org_decided" | "action_requested" | "action_decided" | "action_done" | "action_failed";
+  | "meeting_start" | "meeting_end" | "hired" | "fired" | "server_start" | "run_end" | "org_decided" | "action_requested" | "action_decided" | "action_done" | "action_failed" | "inbox_error";
 
 export interface OfficeEvent {
   id: number;

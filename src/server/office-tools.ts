@@ -9,6 +9,7 @@ import { t } from "./runtime.js";
 import type { Proposal, teamStats } from "./org.js";
 import type { Capability } from "./capabilities.js";
 import type { Action } from "./approvals.js";
+import { lastCustomerId, windowOpen, type Thread } from "./inbox.js";
 
 export interface Colleagues {
   list(): Employee[];
@@ -33,13 +34,14 @@ export interface Colleagues {
   // the approval gate: anything that acts outside the office becomes a request Ahmed decides; the office runs it and reports back
   request(self: Employee, r: RequestIn): { ok: true; id: number } | { ok: false; error: string };
   myRequests(self: Employee, status?: Action["status"]): Action[];
+  inbox(): Thread[];
 }
 
 export interface RequestIn { capability: string; kind: string; summary: string; preview: { text: string; images: string[] }; payload: unknown; at?: number }
 
 export type Proposed = { ok: true; ids: number[]; group?: number } | { ok: false; error: string };
 
-export const OFFICE_TOOLS = ["remember", "propose_idea", "list_ideas", "promote_idea", "review_idea", "edit_idea", "list_colleagues", "message_colleague", "raise_hand", "share_note", "read_notes", "edit_note", "delete_note", "list_tasks", "update_task", "assign_task", "start_task", "colleague_activity", "read_goal", "list_capabilities", "team_stats", "propose_team", "propose_hire", "propose_change", "propose_retire", "propose_manager", "list_proposals", "request_approval", "list_my_requests", "meta_publish"].map((n) => `mcp__office__${n}`);
+export const OFFICE_TOOLS = ["remember", "propose_idea", "list_ideas", "promote_idea", "review_idea", "edit_idea", "list_colleagues", "message_colleague", "raise_hand", "share_note", "read_notes", "edit_note", "delete_note", "list_tasks", "update_task", "assign_task", "start_task", "colleague_activity", "read_goal", "list_capabilities", "team_stats", "propose_team", "propose_hire", "propose_change", "propose_retire", "propose_manager", "list_proposals", "request_approval", "list_my_requests", "meta_publish", "meta_threads", "meta_reply"].map((n) => `mcp__office__${n}`);
 
 const text = (s: string, isError = false) => ({ content: [{ type: "text" as const, text: s }], ...(isError ? { isError: true } : {}) });
 
@@ -125,6 +127,28 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
         preview: { text: preview, images: files }, payload: { platforms: list, captions: Object.fromEntries(list.map((p) => [p, cap[p]])) }, ...(when !== undefined ? { at: when } : {}),
       }));
     })] : []),
+    ...(holds("meta.inbox") ? [
+      tool("meta_threads", t("server.meta.threadsDesc"), { status: z.enum(["open", "answered", "closed", "all"]).optional() }, async ({ status }) => {
+        const now = Date.now();
+        const list = colleagues.inbox().filter((x) => (status === "all" ? true : status ? x.status === status : x.status !== "closed")).sort((a, b) => b.updated - a.updated).slice(0, 30);
+        if (!list.length) return text(t("server.meta.noThreads"));
+        return text(list.map((x) => {
+          const left = x.channel === "messenger" || x.channel === "instagram_dm" ? (windowOpen(x, now) ? t("server.meta.windowLeft", { h: Math.max(0, Math.floor((x.lastCustomerAt + 24 * 3600e3 - now) / 3600e3)) }) : t("server.meta.windowClosed")) : "";
+          const msgs = x.messages.slice(-10).map((m) => `  ${m.from === "customer" ? x.customer.name : "Page"} (${new Date(m.at).toISOString().slice(0, 16).replace("T", " ")}): ${m.text.replace(/\s+/g, " ").slice(0, 500)}`);
+          return [`${x.id} [${x.status}] ${x.channel} — ${x.customer.name}${left ? ` — ${left}` : ""}`, ...msgs].join("\n");
+        }).join("\n\n"));
+      }),
+      tool("meta_reply", t("server.meta.replyDesc"), { thread: z.string().describe(t("server.meta.threadDesc")), text: z.string() }, async ({ thread, text: reply }) => {
+        const th = colleagues.inbox().find((x) => x.id === thread.trim());
+        if (!th) return text(t("server.meta.noThread", { thread }), true);
+        if (!reply.trim()) return text(t("server.meta.empty"), true);
+        const last = th.messages.slice(-5).map((m) => `${m.from === "customer" ? th.customer.name : "Page"}: ${m.text}`).join("\n");
+        return requested(colleagues.request(self, {
+          capability: "meta.inbox", kind: "meta.reply", summary: t("server.meta.replySummary", { name: th.customer.name, channel: th.channel }),
+          preview: { text: `${last}\n\n→ ${reply.trim()}`, images: [] }, payload: { thread: th.id, text: reply.trim(), basedOn: lastCustomerId(th) },
+        }));
+      }),
+    ] : []),
   ];
   return [
       ...testTools,

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import type { Fetched, Thread, InboxMessage } from "./inbox.js";
 
 // Meta (Facebook Page + Instagram professional account) through the Graph API with plain fetch. The page token lives only in
 // ~/.pixel-office/meta.json (mode 600); nothing this module returns or prints contains it.
@@ -39,7 +40,7 @@ export class GraphError extends Error { constructor(message: string, public stat
 
 // One Graph call. GET params go in the query; POST params as a form (or a FormData for uploads). Errors come back stripped.
 export async function graph<T = any>(cfg: MetaConfig, f: Fetch, method: "GET" | "POST" | "DELETE", p: string, params: Record<string, unknown> | FormData = {}): Promise<T> {
-  const url = new URL(`https://graph.facebook.com/${cfg.graphVersion}${p.startsWith("/") ? p : `/${p}`}`);
+  const url = new URL(`${process.env.PIXEL_OFFICE_GRAPH_BASE || "https://graph.facebook.com"}/${cfg.graphVersion}${p.startsWith("/") ? p : `/${p}`}`);
   let body: BodyInit | undefined;
   if (params instanceof FormData) { params.set("access_token", cfg.pageToken); body = params; }
   else if (method === "GET") {
@@ -151,9 +152,60 @@ export function metaClient(cfg: MetaConfig, f: Fetch = fetch, sleep: (ms: number
       const link = (await g<{ permalink?: string }>("GET", `/${id}`, { fields: "permalink" })).permalink ?? `https://www.instagram.com/`;
       return { id, url: link };
     },
+
+    // ---- the inbox ----
+    // Messenger and Instagram conversations with messages since `since` (the last 10 of each).
+    async fetchDMs(since: number): Promise<Fetched[]> {
+      const out: Fetched[] = [];
+      for (const platform of ["messenger", "instagram"] as const) {
+        if (platform === "instagram" && !cfg.igUserId) continue;
+        const own = platform === "instagram" ? cfg.igUserId : cfg.pageId;
+        const r = await g<{ data?: any[] }>("GET", `/${cfg.pageId}/conversations`, { platform, fields: "participants,updated_time,messages.limit(10){id,from,message,created_time}", limit: "25" });
+        for (const c of r.data ?? []) {
+          const other = (c.participants?.data ?? []).find((x: any) => x.id !== own && x.id !== cfg.pageId);
+          if (!other) continue;
+          const messages: InboxMessage[] = (c.messages?.data ?? [])
+            .map((x: any) => ({ id: String(x.id), from: x.from?.id === own || x.from?.id === cfg.pageId ? "page" : "customer", text: String(x.message ?? ""), at: timeOf(x.created_time) }) as InboxMessage)
+            .filter((x: InboxMessage) => x.at >= since).sort((a: InboxMessage, b: InboxMessage) => a.at - b.at);
+          if (messages.length) out.push({ channel: platform === "instagram" ? "instagram_dm" : "messenger", externalId: String(c.id), customer: { id: String(other.id), name: String(other.name ?? other.username ?? other.id) }, messages });
+        }
+      }
+      return out;
+    },
+    // Top-level comments (and the replies under them) on the given posts, since `since`. One thread per top-level comment.
+    async fetchComments(posts: Array<{ platform: "facebook" | "instagram"; id: string }>, since: number): Promise<Fetched[]> {
+      const out: Fetched[] = [];
+      for (const post of posts) {
+        const fb = post.platform === "facebook";
+        const r = await g<{ data?: any[] }>("GET", `/${post.id}/comments`, fb
+          ? { fields: "id,from,message,created_time,comments{id,from,message,created_time}", filter: "toplevel", limit: "50" }
+          : { fields: "id,from,username,text,timestamp,replies{id,from,username,text,timestamp}", limit: "50" });
+        for (const c of r.data ?? []) {
+          const own = fb ? cfg.pageId : cfg.igUserId;
+          const msg = (x: any): InboxMessage => ({ id: String(x.id), from: x.from?.id && x.from.id === own ? "page" : "customer", text: String((fb ? x.message : x.text) ?? ""), at: timeOf(fb ? x.created_time : x.timestamp) });
+          const messages = [msg(c), ...((fb ? c.comments?.data : c.replies?.data) ?? []).map(msg)].filter((x) => x.at >= since).sort((a, b) => a.at - b.at);
+          if (!messages.length) continue;
+          const name = fb ? c.from?.name : c.username ?? c.from?.username;
+          out.push({ channel: fb ? "facebook_comment" : "instagram_comment", externalId: String(c.id), customer: { id: String(c.from?.id ?? name ?? c.id), name: String(name ?? "?") }, messages });
+        }
+      }
+      return out;
+    },
+    // A DM answer inside the 24-hour window (the caller checks it).
+    async sendDM(t: Thread, text: string): Promise<{ id: string }> {
+      const r = await g<{ message_id: string }>("POST", `/${cfg.pageId}/messages`, { recipient: { id: t.customer.id }, messaging_type: "RESPONSE", message: { text } });
+      return { id: String(r.message_id) };
+    },
+    // A reply under a comment: Facebook /{comment}/comments, Instagram /{comment}/replies.
+    async replyComment(t: Thread, text: string): Promise<{ id: string }> {
+      const r = await g<{ id: string }>("POST", `/${t.externalId}/${t.channel === "instagram_comment" ? "replies" : "comments"}`, { message: text });
+      return { id: String(r.id) };
+    },
   };
 }
 export type MetaClient = ReturnType<typeof metaClient>;
+
+const timeOf = (s: unknown) => Date.parse(String(s ?? "").replace(/([+-]\d{2})(\d{2})$/, "$1:$2")) || 0;
 
 export interface PublishPayload { platforms: Array<"facebook" | "instagram">; captions: { facebook?: string; instagram?: string } }
 // The meta.publish handler's work: each platform once. A platform already in `progress` (an earlier try, or before a restart) is

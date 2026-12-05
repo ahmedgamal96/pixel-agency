@@ -19,7 +19,8 @@ import { teamStats, validateProposal, type Proposal, type ScheduleSpec, type Cha
 import { listCapabilities, applyCapabilities, metaCapabilities } from "./capabilities.js";
 import { officeToolDefs, type RequestIn } from "./office-tools.js";
 import { decide, due as dueActions, start as startAction, finish as finishAction, recover, MAX_TRIES, type Action } from "./approvals.js";
-import { loadMetaConfig, metaClient, runPublish, strip as stripToken, type PublishPayload } from "./meta.js";
+import { loadMetaConfig, metaClient, runPublish, strip as stripToken, type PublishPayload, type Published } from "./meta.js";
+import { mergeFetched, windowOpen, lastCustomerId, type Thread } from "./inbox.js";
 import { initSkills, skillCatalog, viewOfSkill, skillById, previewSkill, installSkill, uninstallSkill, installedIds } from "./skills.js";
 import { CATEGORIES, initIntegrations, listIntegrations, saveIntegration, checkIntegration, removeIntegration, entryOf, startOAuth, finishOAuth, addCustom, gateway, setOwnClient } from "./integrations.js";
 import { CLAUDE_MODELS, PROVIDERS, activeModels, isActiveModel, initProviders, providersReady, providerStatuses, updateProvider, installProvider, loginProvider, refreshProvider, canInstall, canLogin, type ProviderId } from "./providers.js";
@@ -234,6 +235,7 @@ const colleaguesOf = (o: OfficeRt) => ({
   goal: () => readGoal(o),
   capabilities: () => capabilitiesNow(),
   request: (self: Employee, r: RequestIn) => request(o, self, r),
+  inbox: () => loadInbox(o).threads,
   myRequests: (self: Employee, status?: Action["status"]) => loadActions(o).actions.filter((a) => a.by === self.cfg.id && (!status || a.status === status)),
   stats: (days: number) => teamStats(o.board.tasks, [...o.employees.values()].map((e) => ({ id: e.cfg.id, name: e.cfg.name, department: e.cfg.department, lastActivity: e.lastActivity })), Date.now(), days, isParkNote),
 });
@@ -373,6 +375,91 @@ registerHandler("meta.publish", {
     if (!cfg) throw new Error("meta.json is missing (docs/AGENCY.md §10)");
     try { return await runPublish(metaClient(cfg), payload as PublishPayload, a.preview.images, a.progress ?? {}, save); }
     catch (err) { throw new Error(stripToken(cfg, (err as Error).message)); }
+  },
+});
+// ---- the inbox: DMs and comments, kept in inbox.json per office; the first holder of meta.inbox gets a task when customers write ----
+interface InboxDoc { threads: Thread[]; lastFetch?: number }
+const inboxFile = (o: OfficeRt) => path.join(o.store.dir, "inbox.json");
+const loadInbox = (o: OfficeRt): InboxDoc => readJsonSafe<InboxDoc>(inboxFile(o), () => ({ threads: [] }), { validate: (d) => !!d && Array.isArray((d as InboxDoc).threads), label: "inbox" });
+const saveInbox = (o: OfficeRt, doc: InboxDoc) => writeJsonAtomicSync(inboxFile(o), doc);
+const INBOX_MS = Number(process.env.PIXEL_OFFICE_INBOX_MS) > 0 ? Number(process.env.PIXEL_OFFICE_INBOX_MS) : 2 * 60e3;
+const INBOX_BACKOFF = [2, 5, 15, 30].map((m) => m * 60e3);
+const inboxState = new Map<string, { nextAt: number; fails: number; lastErrorEvent: number; running: boolean }>();
+const inboxHolders = (o: OfficeRt) => [...o.employees.values()].filter((e) => e.cfg.capabilities?.includes("meta.inbox")).sort((a, b) => a.cfg.id.localeCompare(b.cfg.id));
+// Posts the office published in the last 30 days (their comments are watched), from finished meta.publish requests.
+function publishedPosts(o: OfficeRt, days = 30) {
+  const since = Date.now() - days * 86400e3, out: Array<{ platform: "facebook" | "instagram"; id: string; at: number; caption: string }> = [];
+  for (const a of loadActions(o).actions) {
+    if (a.kind !== "meta.publish" || !a.progress || (a.triedAt ?? a.created) < since) continue;
+    for (const platform of ["facebook", "instagram"] as const) {
+      const p = a.progress[platform] as Published | undefined;
+      if (p?.id) out.push({ platform, id: p.id, at: a.triedAt ?? a.created, caption: (a.payload as PublishPayload).captions?.[platform] ?? "" });
+    }
+  }
+  return out;
+}
+async function checkInbox(o: OfficeRt) {
+  const cfg = loadMetaConfig();
+  const holders = inboxHolders(o);
+  if (!cfg || !holders.length) return;
+  const st = inboxState.get(o.def.id) ?? { nextAt: 0, fails: 0, lastErrorEvent: 0, running: false };
+  inboxState.set(o.def.id, st);
+  const now = Date.now();
+  if (st.running || now < st.nextAt) return;
+  st.running = true;
+  try {
+    const doc = loadInbox(o);
+    const since = doc.lastFetch ? doc.lastFetch - 10 * 60e3 : now - 7 * 86400e3;
+    const c = metaClient(cfg);
+    const fetched = [...await c.fetchDMs(since), ...await c.fetchComments(publishedPosts(o).map(({ platform, id }) => ({ platform, id })), since)];
+    const cur = loadInbox(o); // a reply may have been stored meanwhile
+    const r = mergeFetched(cur.threads, fetched, now);
+    saveInbox(o, { threads: r.threads, lastFetch: now });
+    st.fails = 0;
+    st.nextAt = now + INBOX_MS;
+    if (r.newCustomerMessages > 0) {
+      const head = t("server.meta.inboxTask", { n: "" }).split("(")[0].trim();
+      const holder = holders[0];
+      const open = o.board.tasks.some((k) => k.owner === holder.cfg.id && k.status !== "done" && k.title.startsWith(head));
+      if (!open) {
+        const k = o.board.addTask(holder.cfg.id, t("server.meta.inboxTask", { n: r.newCustomerMessages }), t("server.meta.inboxTaskDetail"), "system", false);
+        launch(o, k);
+      }
+    }
+  } catch (err) {
+    const msg = stripToken(cfg, err instanceof Error ? err.message : String(err));
+    st.fails++;
+    st.nextAt = now + INBOX_BACKOFF[Math.min(st.fails, INBOX_BACKOFF.length) - 1];
+    if (now - st.lastErrorEvent >= 3600e3) {
+      st.lastErrorEvent = now;
+      logEvent(o, { kind: "inbox_error", by: "system", data: { message: msg.slice(0, 300) } });
+      console.warn(`[inbox] ${o.def.id}: ${msg}`);
+    }
+  } finally { st.running = false; }
+}
+registerHandler("meta.reply", {
+  capability: "meta.inbox", retry: false,
+  precheck: (payload, o) => {
+    const p = payload as { thread: string; basedOn: string };
+    const th = loadInbox(o).threads.find((x) => x.id === p.thread);
+    if (!th) return t("server.meta.noThread", { thread: p.thread });
+    if (lastCustomerId(th) !== p.basedOn) return t("server.meta.stale", { name: th.customer.name });
+    if (!windowOpen(th, Date.now())) return t("server.meta.expired", { name: th.customer.name });
+    return undefined;
+  },
+  run: async (payload, o) => {
+    const p = payload as { thread: string; text: string };
+    const cfg = loadMetaConfig();
+    if (!cfg) throw new Error("meta.json is missing (docs/AGENCY.md §10)");
+    const th = loadInbox(o).threads.find((x) => x.id === p.thread);
+    if (!th) throw new Error(t("server.meta.noThread", { thread: p.thread }));
+    let sent: { id: string };
+    try { sent = th.channel === "messenger" || th.channel === "instagram_dm" ? await metaClient(cfg).sendDM(th, p.text) : await metaClient(cfg).replyComment(th, p.text); }
+    catch (err) { throw new Error(stripToken(cfg, (err as Error).message)); }
+    const doc = loadInbox(o);
+    const cur = doc.threads.find((x) => x.id === p.thread);
+    if (cur) { cur.messages.push({ id: sent.id, from: "page", text: p.text, at: Date.now() }); cur.status = "answered"; cur.updated = Date.now(); saveInbox(o, doc); }
+    return { text: t("server.meta.sent", { name: th.customer.name }), links: [] };
   },
 });
 interface ActionsDoc { next: number; actions: Action[] }
@@ -748,7 +835,9 @@ function tick(o: OfficeRt, now = new Date()) {
   }
   // (c) approved requests whose time came, and failed ones that retry
   runDue(o);
-  // (d) the night window: the Mac stays awake (caffeinate) so nightly work runs
+  // (d) the inbox, every 2 minutes while someone holds meta.inbox (backs off on Graph errors)
+  void checkInbox(o).catch((err) => console.error(`[inbox] ${err instanceof Error ? err.message : err}`));
+  // (e) the night window: the Mac stays awake (caffeinate) so nightly work runs
   keepAwake(now);
 }
 
