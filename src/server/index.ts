@@ -21,7 +21,8 @@ import { CATEGORIES, initIntegrations, listIntegrations, saveIntegration, checkI
 import { CLAUDE_MODELS, PROVIDERS, activeModels, isActiveModel, initProviders, providersReady, providerStatuses, updateProvider, installProvider, loginProvider, refreshProvider, canInstall, canLogin, type ProviderId } from "./providers.js";
 import { createGuard, isLoopbackHost } from "./security.js";
 import { acquireLock } from "./lock.js";
-import { writeFileAtomicSync } from "./fsutil.js";
+import { writeFileAtomicSync, readJsonSafe, writeJsonAtomicSync } from "./fsutil.js";
+import { dueSchedules, parseWhen, type Schedule } from "./schedules.js";
 import { Ledger, dayKey, type Cap } from "./ledger.js";
 import { initPrices, pricesFile, customPrices, parsePrices, saveCustomPrices, DEFAULT_PRICES } from "./prices.js";
 import { EventLog, type OfficeEvent } from "./events.js";
@@ -441,6 +442,49 @@ function closeStuckDiscovery(o: OfficeRt, now = Date.now()) {
   nudgeManager(o);
 }
 
+// ---- the office tick: recurring tasks, tasks parked on a used-up plan, and keeping the Mac awake at night ----
+const schedulesFile = (o: OfficeRt) => path.join(o.store.dir, "schedules.json");
+const loadSchedules = (o: OfficeRt): Schedule[] => readJsonSafe<Schedule[]>(schedulesFile(o), () => [], { validate: Array.isArray, label: "schedules" });
+const saveSchedules = (o: OfficeRt, list: Schedule[]) => writeJsonAtomicSync(schedulesFile(o), list);
+
+function tick(o: OfficeRt, now = new Date()) {
+  // (a) recurring tasks whose time came; a run missed while the Mac slept happens once
+  const list = loadSchedules(o);
+  const due = dueSchedules(list, now);
+  for (const s of due) {
+    if (!o.employees.has(s.owner)) continue;
+    const k = o.board.addTask(s.owner, s.title, s.detail, "schedule", s.review);
+    s.lastRun = now.getTime();
+    launch(o, k);
+  }
+  if (due.length) saveSchedules(o, list);
+  // (b) tasks parked on a used-up plan whose reset time came
+  for (const k of o.board.tasks) {
+    if (k.status !== "blocked" || k.limitWaitUntil === undefined || k.limitWaitUntil > now.getTime()) continue;
+    o.board.updateTask(k.id, { status: "todo" }, "system");
+    o.board.markTask(k.id, { limitWaitUntil: null });
+    launch(o, k);
+  }
+  // (c) the night window: the Mac stays awake (caffeinate) so nightly work runs
+  keepAwake(now);
+}
+
+let caffeinate: ReturnType<typeof spawn> | undefined;
+const hm = (s: string) => { const [h, m] = s.split(":").map(Number); return h * 60 + m; };
+function keepAwake(now: Date) {
+  if (process.platform !== "darwin" || (caffeinate && caffeinate.exitCode === null)) return;
+  const w = settings.awakeWindow ?? { from: "23:00", to: "11:00" };
+  const from = hm(w.from), to = hm(w.to), cur = now.getHours() * 60 + now.getMinutes();
+  const inside = from <= to ? cur >= from && cur < to : cur >= from || cur < to;
+  if (!inside) return;
+  const left = ((to - cur + 1440) % 1440) * 60 - now.getSeconds();
+  try {
+    caffeinate = spawn("caffeinate", ["-i", "-t", String(Math.max(60, left))], { stdio: "ignore" });
+    caffeinate.on("error", () => { caffeinate = undefined; });
+  } catch { caffeinate = undefined; }
+}
+const TICK_MS = Number(process.env.PIXEL_OFFICE_TICK_MS) > 0 ? Number(process.env.PIXEL_OFFICE_TICK_MS) : 60e3;
+
 function openOffice(def: OfficeDef): OfficeRt {
   if (!def.name) def.name = t("ui.offices.default");
   const store = storeFor(def);
@@ -855,6 +899,28 @@ r.post("/board/tasks/:id/start", (req: OReq, res) => {
   if (!o || !k || !owner) return res.status(404).json({ error: t("server.notFound") });
   if (owner.inMeeting) return res.status(409).json({ error: t("server.board.inMeeting", { id: k.id, name: owner.cfg.name }) });
   res.json({ ...k, launch: launch(o, k) });
+});
+// Recurring tasks (schedules.ts): the whole list at once. A bad time spec or an unknown owner refuses the lot.
+r.get("/schedules", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  res.json(loadSchedules(o));
+});
+r.put("/schedules", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  if (!Array.isArray(req.body)) return res.status(400).json({ error: "array of schedules expected" });
+  const list: Schedule[] = [];
+  for (const [i, x] of (req.body as Array<Record<string, unknown>>).entries()) {
+    const when = String(x?.when ?? ""), owner = String(x?.owner ?? ""), title = clean(x?.title, 160);
+    if (!parseWhen(when)) return res.status(400).json({ error: `schedule ${i + 1}: bad "when" (${when})` });
+    if (!o.employees.has(owner)) return res.status(400).json({ error: `schedule ${i + 1}: unknown owner (${owner})` });
+    if (!title) return res.status(400).json({ error: `schedule ${i + 1}: title is required` });
+    const lastRun = Number(x.lastRun);
+    list.push({ id: clean(x.id, 60) || crypto.randomUUID().slice(0, 8), owner, title, detail: clean(x.detail, 8000), when, review: x.review !== false, enabled: x.enabled !== false, ...(Number.isFinite(lastRun) && lastRun > 0 ? { lastRun } : {}) });
+  }
+  saveSchedules(o, list);
+  res.json(list);
 });
 r.put("/board/tasks/:id", (req: OReq, res) => {
   const o = officeOf(req), b = req.body ?? {};
@@ -1623,6 +1689,8 @@ server.listen(settings.port, settings.host, () => {
   // work the last run left "doing" (or queued in memory) is put right before anything else starts
   for (const o of offices.values()) safe(`stuck tasks of ${o.def.id}`, () => reconcileAtStart(o))();
   setInterval(() => { for (const o of offices.values()) safe(`stuck check of ${o.def.id}`, () => checkStuck(o))(); }, STUCK_CHECK_MS).unref();
+  for (const o of offices.values()) safe(`tick of ${o.def.id}`, () => tick(o))();
+  setInterval(() => { for (const o of offices.values()) safe(`tick of ${o.def.id}`, () => tick(o))(); }, TICK_MS).unref();
   // boss messages still queued when the office last stopped go out now, instead of waiting for some later event
   for (const o of offices.values()) for (const e of o.employees.values()) if (e.queue.length) safe(`queued messages of ${e.cfg.id}`, () => e.poke())();
   if (process.env.PIXEL_OFFICE_OPEN === "1") {
@@ -1634,6 +1702,7 @@ server.listen(settings.port, settings.host, () => {
 async function shutdown(code = 0) {
   if (stopping) return;
   stopping = true;
+  try { caffeinate?.kill(); } catch {}
   setTimeout(() => { releaseLock(); process.exit(code); }, 10e3).unref(); // an interrupt that hangs must not keep the lock forever
   // "keep": a board task that was running stays "doing" instead of falling back to "todo". At the next start reconcileAtStart finds
   // it with nobody on it: by hand it goes back to "todo" (Start continues it in its own saved session), otherwise its owner
