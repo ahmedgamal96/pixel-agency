@@ -489,12 +489,13 @@ function openOffice(def: OfficeDef): OfficeRt {
   if (!def.name) def.name = t("ui.offices.default");
   const store = storeFor(def);
   const employees = new Map<string, Employee>();
-  let manager: string | undefined;
+  let manager: string | undefined, hr: string | undefined;
   for (const cfg of loadEmployees(def)) {
     if (employees.has(cfg.id)) throw new Error(t("server.duplicateId", { id: cfg.id }));
     // one project manager per office, also when agent.md files were edited by hand: the first one keeps the role
     if (cfg.manager && manager) { console.warn(t("server.board.extraManager", { name: cfg.name, manager })); cfg.manager = false; writeAgentFile(cfg); }
     else if (cfg.manager) manager = cfg.name;
+    if (cfg.hr && hr) { cfg.hr = undefined; writeAgentFile(cfg); } else if (cfg.hr) hr = cfg.name; // one HR employee per office
     employees.set(cfg.id, new Employee(cfg, store));
   }
   const board = new Board(store.dir);
@@ -556,7 +557,7 @@ app.use(express.static(path.join(PKG_ROOT, "web")));
 
 function publicInfo(e: Employee) {
   const { id, name, role, color, look, officeId } = e.cfg;
-  return { id, office: officeId, name, role, color, look, engine: e.engine, status: e.status, cost: e.cost, context: e.context, task: e.currentTask ?? null, model: e.model ?? e.cfg.model ?? null, sickUntil: e.sickUntil || undefined, manager: !!e.cfg.manager, queued: e.queue.length, compacting: e.isCompacting,
+  return { id, office: officeId, name, role, color, look, engine: e.engine, status: e.status, cost: e.cost, context: e.context, task: e.currentTask ?? null, model: e.model ?? e.cfg.model ?? null, sickUntil: e.sickUntil || undefined, manager: !!e.cfg.manager, hr: !!e.cfg.hr, department: e.cfg.department ?? null, queued: e.queue.length, compacting: e.isCompacting,
     pendingAsks: e.pendingAsks, unread: unreadOf(e) };
 }
 // Answers of an employee the boss has not seen yet; kept in the office state so a reload does not forget them.
@@ -1379,6 +1380,10 @@ r.put("/employees/:id", async (req: OReq, res) => {
   if (b.manager !== undefined) cfg.manager = !!b.manager;
   // one project manager per office: appointing a new one relieves the previous
   if (cfg.manager && !e.cfg.manager) for (const other of o.employees.values()) if (other !== e && other.cfg.manager) { const oc = { ...other.cfg, manager: false }; writeAgentFile(oc); await other.applyConfig(oc); }
+  if (b.department !== undefined) cfg.department = clean(b.department, 40) || undefined;
+  if (b.hr !== undefined) cfg.hr = !!b.hr || undefined;
+  // one HR employee per office, the same way as the project manager
+  if (cfg.hr && !e.cfg.hr) for (const other of o.employees.values()) if (other !== e && other.cfg.hr) { const oc = { ...other.cfg, hr: undefined }; writeAgentFile(oc); await other.applyConfig(oc); }
   writeAgentFile(cfg);
   await e.applyConfig(cfg);
   syncAgents(o);

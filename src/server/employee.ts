@@ -53,6 +53,8 @@ export interface EmployeeConfig {
   refreshHours?: number;
   effort?: "low" | "medium" | "high" | "xhigh" | "max";
   hired?: string;
+  department?: string; // the agency department (الإدارة, HR, المحتوى, الردود, الإعلانات, السيلز…); free text
+  hr?: boolean;        // the HR employee: may propose hires, instruction changes and retirements (one per office)
   manager?: boolean; // project manager: sees everybody's activity and assigns tasks
   worktree?: boolean; // works in a private git worktree (branch po/<id>) so parallel code changes cannot collide
   baseCwd?: string;   // the configured working folder; `cwd` is the worktree inside it when `worktree` is on

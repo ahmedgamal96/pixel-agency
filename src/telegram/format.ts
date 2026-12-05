@@ -4,7 +4,7 @@ import type { Quota, Window } from "../server/quota.js";
 // What the bot says. Pure: boards, quotas and clocks come in, text and button payloads go out. The bot has one reader
 // (Ahmed), so the Arabic texts live here instead of in locales/.
 
-export interface Member { id: string; name: string }
+export interface Member { id: string; name: string; department?: string | null }
 export interface BoardView { tasks: Task[] }
 export interface Button { text: string; data: string }
 
@@ -32,11 +32,17 @@ export function usageLines(quota: Quota): string[] {
 
 export function morningReport(board: BoardView, quota: Quota, employees: Member[]): string {
   const out = ["☀️ صباح الخير، ده شغل النهارده:", ""];
-  for (const e of employees) {
-    const open = board.tasks.filter((k) => k.owner === e.id && (k.status === "todo" || k.status === "doing"));
-    if (!open.length) continue;
-    out.push(`👤 ${e.name}`);
-    for (const k of open) out.push(`  • #${k.id} ${k.title} (${STATUS[k.status]})`);
+  const depts = [...new Set(employees.map((e) => e.department || ""))];
+  for (const d of depts) {
+    const people = employees.filter((e) => (e.department || "") === d)
+      .map((e) => ({ e, open: board.tasks.filter((k) => k.owner === e.id && (k.status === "todo" || k.status === "doing")) }))
+      .filter((x) => x.open.length);
+    if (!people.length) continue;
+    if (d) out.push(`🏢 ${d}`);
+    for (const { e, open } of people) {
+      out.push(`👤 ${e.name}`);
+      for (const k of open) out.push(`  • #${k.id} ${k.title} (${STATUS[k.status]})`);
+    }
   }
   if (out.length === 2) out.push("مفيش مهام مفتوحة.");
   out.push("", "📊 الاستهلاك:", ...usageLines(quota));

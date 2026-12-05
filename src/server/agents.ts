@@ -125,6 +125,8 @@ export function loadEmployee(dir: string, index: number, office: OfficeDef): Emp
     effort: meta.effort as EmployeeConfig["effort"],
     hired: meta.hired ?? fs.statSync(dir).birthtime.toISOString().slice(0, 10),
     manager: meta.manager === "true",
+    department: meta.department?.trim() || undefined,
+    hr: meta.hr === "true" || undefined,
     worktree, baseCwd,
     connectorsOff: meta.connectorsOff ? meta.connectorsOff.split(",").map((x) => x.trim()).filter(Boolean) : undefined,
     integrations: meta.integrations ? meta.integrations.split(",").map((x) => x.trim()).filter(Boolean) : undefined,
@@ -168,6 +170,8 @@ export function writeAgentFile(cfg: EmployeeConfig) {
   if (cfg.effort) lines.push(`effort: ${cfg.effort}`);
   if (cfg.permissionMode && cfg.permissionMode !== "default") lines.push(`permissionMode: ${cfg.permissionMode}`);
   if (cfg.manager) lines.push(`manager: true`);
+  if (cfg.department) lines.push(`department: ${cfg.department}`);
+  if (cfg.hr) lines.push(`hr: true`);
   if (cfg.worktree) lines.push(`worktree: true`);
   if (cfg.allowedTools?.length) lines.push(`tools: ${cfg.allowedTools.join(", ")}`);
   if (cfg.connectorsOff?.length) lines.push(`connectorsOff: ${cfg.connectorsOff.join(", ")}`);
@@ -181,7 +185,7 @@ export function writeAgentFile(cfg: EmployeeConfig) {
 }
 
 // Creates <employeesDir>/<id>/ with agent.md, memory and skills/ for a newly hired employee.
-export function createEmployeeDir(office: OfficeDef, input: { name: string; role: string; prompt: string; color: string; look: Record<string, unknown>; model?: string; fallbackModel?: string; effort?: EmployeeConfig["effort"]; permissionMode?: EmployeeConfig["permissionMode"]; cwd?: string }): string {
+export function createEmployeeDir(office: OfficeDef, input: { name: string; role: string; prompt: string; color: string; look: Record<string, unknown>; model?: string; fallbackModel?: string; department?: string; effort?: EmployeeConfig["effort"]; permissionMode?: EmployeeConfig["permissionMode"]; cwd?: string }): string {
   const { memoryFile, refreshHours } = getSettings();
   const { employeesDir } = office;
   const cwd = input.cwd ? expandHome(input.cwd) : office.cwd;
@@ -193,7 +197,7 @@ export function createEmployeeDir(office: OfficeDef, input: { name: string; role
   const cfg: EmployeeConfig = {
     id, name: input.name, role: input.role, color: input.color, look: input.look,
     systemPrompt: input.prompt, cwd, dir, agentFile: path.join(dir, "agent.md"), officeId: office.id,
-    model: input.model, fallbackModel: input.fallbackModel, effort: input.effort, permissionMode: input.permissionMode,
+    model: input.model, fallbackModel: input.fallbackModel, department: input.department, effort: input.effort, permissionMode: input.permissionMode,
     hired: new Date().toISOString().slice(0, 10), refreshHours,
   };
   writeAgentFile(cfg);

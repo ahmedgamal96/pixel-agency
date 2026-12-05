@@ -31,7 +31,7 @@ export function officeClient(base: string, office?: string): OfficeClient {
   const send = async <T>(method: string, p: string, body?: unknown) =>
     json<T>(await fetch(await url(p), { method, headers: body ? { "content-type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined }));
   return {
-    employees: async () => (await send<Array<{ id: string; name: string }>>("GET", "/employees")).map((e) => ({ id: e.id, name: e.name })),
+    employees: async () => (await send<Array<{ id: string; name: string; department?: string | null }>>("GET", "/employees")).map((e) => ({ id: e.id, name: e.name, department: e.department ?? null })),
     board: () => send("GET", "/board"),
     quota: () => send("GET", "/quota"),
     addTask: (b) => send("POST", "/board/tasks", b),
