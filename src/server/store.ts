@@ -100,9 +100,11 @@ export class Store {
   }
 
   attachmentPath(id: string, name: string): string | null {
-    if (!/^[\w.-]+$/.test(name) || !/^[\w.-]+$/.test(id)) return null;
-    const p = path.join(this.attachmentsDir, id, name);
-    return fs.existsSync(p) ? p : null;
+    if (!/^[\w-][\w.-]*\.(?:png|jpe?g|gif|webp)$/i.test(name) || !/^[\w-][\w.-]*$/.test(id)) return null;
+    const dir = path.join(this.attachmentsDir, id);
+    if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return null;
+    const p = path.join(dir, name);
+    return fs.lstatSync(p, { throwIfNoEntry: false })?.isFile() ? p : null;
   }
 
   loadHistory(id: string): ChatMessage[] {

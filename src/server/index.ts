@@ -4,7 +4,8 @@ import http from "node:http";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import express, { type Request } from "express";
 import { WebSocketServer, WebSocket } from "ws";
-import { Employee, listConnectors, IMAGE_TYPES, type EmployeeConfig, type ImageInput } from "./employee.js";
+import { Employee, listConnectors, type EmployeeConfig } from "./employee.js";
+import { CHAT_IMAGE_MAX, imageMediaType, type ImageInput } from "./chat-images.js";
 import { Store } from "./store.js";
 import { Meeting } from "./meeting.js";
 import { Board, TASK_STATUSES, IDEA_STATUSES, type TaskStatus, type Task, type IdeaStatus, type Effort } from "./board.js";
@@ -23,7 +24,7 @@ import { officeMetaConfig, metaAccount, metaClient, runPublish, insightsReport, 
 import { mergeFetched, windowOpen, lastCustomerId, type Thread } from "./inbox.js";
 import { initSkills, skillCatalog, viewOfSkill, skillById, previewSkill, installSkill, uninstallSkill, installedIds } from "./skills.js";
 import { CATEGORIES, initIntegrations, listIntegrations, saveIntegration, checkIntegration, removeIntegration, entryOf, startOAuth, finishOAuth, addCustom, gateway, setOwnClient } from "./integrations.js";
-import { CLAUDE_MODELS, PROVIDERS, activeModels, isActiveModel, initProviders, providersReady, providerStatuses, updateProvider, installProvider, loginProvider, refreshProvider, canInstall, canLogin, type ProviderId } from "./providers.js";
+import { CLAUDE_MODELS, PROVIDERS, activeModels, engineOf, isActiveModel, initProviders, providersReady, providerStatuses, updateProvider, installProvider, loginProvider, refreshProvider, canInstall, canLogin, type ProviderId } from "./providers.js";
 import { createGuard, isLoopbackHost } from "./security.js";
 import { acquireLock } from "./lock.js";
 import { writeFileAtomicSync, readJsonSafe, writeJsonAtomicSync } from "./fsutil.js";
@@ -36,6 +37,7 @@ import { OfficeLayout } from "./layout.js";
 import { RunLog, sessionTranscript, type RunStatus } from "./runs.js";
 import { getQuota, onQuota } from "./quota.js";
 import type { Spend } from "./employee.js";
+import type { ModelTokens } from "./model-usage.js";
 
 const R = rootFromEnv();
 // Global mode sets itself up on first run; project mode expects `pixel-office init`.
@@ -152,7 +154,7 @@ function checkCap(o: OfficeRt) {
   }
 }
 function recordSpend(o: OfficeRt, e: Employee, s: Spend) {
-  o.ledger.add({ ts: Date.now(), emp: e.cfg.id, empName: e.cfg.name, engine: s.engine, model: s.model, kind: s.kind, ...(s.task !== undefined ? { task: s.task } : {}), cost: s.cost, ...(s.tokens ? { tokens: s.tokens } : {}) });
+  o.ledger.add({ ts: Date.now(), emp: e.cfg.id, empName: e.cfg.name, ...s });
   if (s.task !== undefined && !o.openRuns.has(s.task)) { const k = o.board.tasks.find((x) => x.id === s.task); if (k?.status === "doing") openRun(o, k); }
   broadcast({ type: "costs", office: o.def.id, ...costsBrief(o) });
   checkCap(o);
@@ -954,8 +956,10 @@ function tick(o: OfficeRt, now = new Date()) {
   // (b) tasks parked on a used-up plan whose reset time came
   for (const k of o.board.tasks) {
     if (k.status !== "blocked" || k.limitWaitUntil === undefined || k.limitWaitUntil > now.getTime()) continue;
+    const primary = k.primaryModel ?? o.employees.get(k.owner)?.cfg.model;
+    const resetSession = k.model && engineOf(k.model) !== engineOf(primary);
     o.board.updateTask(k.id, { status: "todo" }, "system");
-    o.board.markTask(k.id, { limitWaitUntil: null, switches: 0, model: null }); // a reset came: start over on the primary, with switches again
+    o.board.markTask(k.id, { limitWaitUntil: null, switches: 0, model: null, ...(resetSession ? { session: null } : {}) });
     launch(o, k);
   }
   // (c) approved requests whose time came, and failed ones that retry
@@ -1000,7 +1004,7 @@ function openOffice(def: OfficeDef): OfficeRt {
     // one project manager per office, also when agent.md files were edited by hand: the first one keeps the role
     if (cfg.manager && manager) { console.warn(t("server.board.extraManager", { name: cfg.name, manager })); cfg.manager = false; writeAgentFile(cfg); }
     else if (cfg.manager) manager = cfg.name;
-    employees.set(cfg.id, new Employee(cfg, store));
+    employees.set(cfg.id, new Employee(cfg, store, () => settings.manualModel));
   }
   const board = new Board(store.dir);
   const o: OfficeRt = { def, store, employees, board, ledger: new Ledger(store.dir), events: new EventLog(store.dir), runs: new RunLog(store.dir), openRuns: new Map(), progress: new Progress(store.dir, board.tasks), layout: new OfficeLayout(store.dir) };
@@ -1057,7 +1061,12 @@ initIntegrations(settings.dataDir);
 initSkills(settings.dataDir);
 const guard = createGuard({ port: settings.port, host: settings.host, extraHosts: (process.env.PIXEL_OFFICE_ALLOWED_HOSTS ?? "").split(",") });
 app.use(guard.middleware);
-app.use(express.json({ limit: "1mb" }));
+const parseJson = express.json({ limit: "1mb" });
+const parseChatJson = express.json({ limit: "7mb" });
+app.use((req, res, next) => {
+  const chat = req.method === "POST" && /^\/api\/(?:offices\/[^/]+\/)?employees\/[^/]+\/chat\/?$/i.test(req.path);
+  (chat ? parseChatJson : parseJson)(req, res, next);
+});
 app.use(express.static(path.join(PKG_ROOT, "web")));
 
 // What an employee can use now, as capability ids: Chrome and the integrations set on it (by the founder or by hand).
@@ -1128,7 +1137,7 @@ app.get("/attachments/:office/:emp/:file", (req, res) => {
   const o = offices.get(String(req.params.office));
   const p = o?.store.attachmentPath(String(req.params.emp), String(req.params.file));
   if (!p) { res.status(404).end(); return; }
-  res.sendFile(p);
+  res.sendFile(path.basename(p), { root: path.dirname(p) });
 });
 
 // Native "choose folder" dialog on the machine the server runs on (macOS Finder, Windows, zenity/kdialog on Linux).
@@ -1363,14 +1372,51 @@ type OReq = Request<{ office?: string; id?: string; skill?: string }>;
 const officeOf = (req: OReq) => offices.get(req.params.office ?? defaultOfficeId());
 const empOf = (req: OReq) => officeOf(req)?.employees.get(req.params.id ?? "");
 
+const modelSelection = (o: OfficeRt) => ({
+  platform: settings.manualModel ?? null,
+  models: activeModels().map(({ id, name, provider }) => ({ id, name, provider })),
+  employees: [...o.employees.values()].map((e) => ({ id: e.cfg.id, name: e.cfg.name, manual: e.manualModel ?? null, primary: e.primaryModel ?? null })),
+});
+r.get("/model-selection", async (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  await providersReady;
+  res.json(modelSelection(o));
+});
+r.put("/model-selection", async (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const { employee, model } = req.body ?? {};
+  const e = typeof employee === "string" ? o.employees.get(employee) : undefined;
+  if (employee !== undefined && !e) return res.status(404).json({ error: t("server.notFound") });
+  await providersReady;
+  const current = e ? e.manualModel : settings.manualModel;
+  if (model !== null && (typeof model !== "string" || (model !== current && !isActiveModel(model)))) {
+    return res.status(400).json({ error: t("ui.settings.models.manual.unavailable") });
+  }
+  if (e) e.setManualModel(model ?? undefined);
+  else {
+    const raw = readRawConfig(R);
+    if (model === null) delete raw.manualModel;
+    else raw.manualModel = model;
+    writeRawConfig(R, raw);
+    settings.manualModel = model ?? undefined;
+  }
+  broadcast({ type: "model_selection", ...(e ? { office: o.def.id } : {}) });
+  res.json(modelSelection(o));
+});
+
 r.post("/employees/:id/chat", requireApprovalKey, async (req: OReq, res) => {
   const employee = empOf(req);
   if (!employee) return res.status(404).json({ error: t("server.notFound") });
   const message = typeof req.body?.text === "string" ? req.body.text.trim() : "";
-  if (!message || message.length > 4096) return res.status(400).json({ error: "Chat messages must have between 1 and 4096 characters." });
+  const rawImages = req.body?.images;
+  const images = sanitizeImages(rawImages);
+  if (rawImages !== undefined && (!Array.isArray(rawImages) || rawImages.length !== images.length)) return res.status(400).json({ error: t("server.chatImageInvalid") });
+  if ((!message && !images.length) || message.length > 4096) return res.status(400).json({ error: "Send an image or a chat message of up to 4096 characters." });
   const closed = new AbortController();
   res.once("close", () => closed.abort());
-  const reply = await employee.directMessage(message, AbortSignal.any([closed.signal, AbortSignal.timeout(120_000)]));
+  const reply = await employee.directMessage(message, AbortSignal.any([closed.signal, AbortSignal.timeout(120_000)]), images);
   if (!res.destroyed) res.json(reply);
 });
 
@@ -1510,7 +1556,8 @@ r.get("/board/tasks/:id/transcript", async (req: OReq, res) => {
   if (!o || !k) return res.status(404).json({ error: t("server.notFound") });
   const owner = o.employees.get(k.owner);
   if (!k.session) return res.json({ available: false, reason: t("server.runs.noSession"), messages: [] });
-  if (owner?.engine === "codex" || owner?.engine === "gemini" || /^[0-9a-f]{8}-[0-9a-f]{4}-7/i.test(k.session)) return res.json({ available: false, reason: t("server.runs.codex"), messages: [] });
+  const engine = engineOf(k.model ?? k.primaryModel ?? owner?.cfg.model);
+  if (engine === "codex" || engine === "gemini" || /^[0-9a-f]{8}-[0-9a-f]{4}-7/i.test(k.session)) return res.json({ available: false, reason: t("server.runs.codex"), messages: [] });
   const messages = await sessionTranscript(k.session, owner?.cfg.cwd ?? o.def.cwd).catch(() => []);
   if (!messages.length) return res.json({ available: false, reason: t("server.runs.notFound"), messages: [] });
   res.json({ available: true, messages });
@@ -1995,7 +2042,7 @@ function hireEmployee(o: OfficeRt, input: HireInput, by: string): Employee {
     model: input.model, fallbackModel: input.fallbackModel, department: input.department, effort: input.effort, permissionMode: input.permissionMode,
     cwd: input.cwd,
   });
-  const e = new Employee(loadEmployee(dir, o.employees.size, o.def), o.store);
+  const e = new Employee(loadEmployee(dir, o.employees.size, o.def), o.store, () => settings.manualModel);
   e.setColleagues(colleaguesOf(o));
   o.employees.set(e.cfg.id, e);
   wire(e);
@@ -2179,10 +2226,13 @@ function sanitizeImages(raw: unknown): ImageInput[] {
   for (const im of raw.slice(0, 10)) {
     if (!im || typeof im !== "object") continue;
     const { media_type, data } = im as Record<string, unknown>;
-    if (typeof media_type !== "string" || !IMAGE_TYPES.has(media_type) || typeof data !== "string" || !/^[A-Za-z0-9+/=]+$/.test(data)) continue;
+    if (typeof data !== "string" || data.length > Math.ceil(CHAT_IMAGE_MAX / 3) * 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) continue;
     total += data.length;
     if (total > 20 * 1024 * 1024) break;
-    out.push({ media_type: media_type as ImageInput["media_type"], data });
+    const bytes = Buffer.from(data, "base64");
+    const type = imageMediaType(bytes);
+    if (bytes.length > CHAT_IMAGE_MAX || !type || type !== media_type) continue;
+    out.push({ media_type: type, data });
   }
   return out;
 }
@@ -2258,8 +2308,8 @@ function startMeeting(o: OfficeRt, topic: string, ids: string[], interruptBusy: 
   m.on("state", () => { if (o.meeting === m) broadcast({ type: "meeting", office, meeting: m.state() }); });
   m.on("entry", (entry) => { if (o.meeting === m) broadcast({ type: "meeting_entry", office, meetingId: m.id, entry }); });
   m.on("ended", safe("meeting end log", () => logEvent(o, { kind: "meeting_end", by: "user", data: { topic } })));
-  m.on("cost", safe("meeting summary cost", (cost: number, model: string) => {
-    o.ledger.add({ ts: Date.now(), emp: "_meeting", empName: t("server.events.meetingSummary"), engine: "claude", model, kind: "meeting", cost });
+  m.on("cost", safe("meeting summary cost", (cost: number, model: string, models: ModelTokens[]) => {
+    o.ledger.add({ ts: Date.now(), emp: "_meeting", empName: t("server.events.meetingSummary"), engine: "claude", model, kind: "meeting", cost, models });
     broadcast({ type: "costs", office, ...costsBrief(o) });
     checkCap(o);
   }));
@@ -2317,6 +2367,10 @@ async function handleClientMessage(ws: WebSocket, msg: ClientMessage) {
       case "seen": if (setUnread(e, 0)) broadcast({ type: "roster", office: o.def.id, employees: roster(o) }); break;
       case "send": {
         const images = sanitizeImages(msg.images);
+        if (msg.images !== undefined && (!Array.isArray(msg.images) || msg.images.length !== images.length)) {
+          ws.send(JSON.stringify({ type: "error", office: o.def.id, id: e.cfg.id, error: t("server.chatImageInvalid") }));
+          break;
+        }
         // a question about an idea (asked from its card): the idea must exist; the employee gets it as it stands at delivery
         const ideaId = msg.ideaId === undefined || msg.ideaId === null ? undefined : Number(msg.ideaId);
         if (ideaId !== undefined && !o.board.ideas.some((x) => x.id === ideaId)) {

@@ -17,6 +17,7 @@ const settingsUI = (() => {
     render();
     load();
     loadProviders(true);
+    if (tab === "models") loadModelSelection();
   }
   // a number typed but not yet confirmed (no Enter, no click elsewhere) is saved when the tab or the modal closes
   const commit = () => { const a = document.activeElement; if (a?.dataset?.key && modal.contains(a)) a.blur(); };
@@ -98,6 +99,7 @@ const settingsUI = (() => {
     if (await costsUI.saveCap($("setCapDaily").value, $("setCapCodex").value)) renderOffice();
   };
   $("setCostsLink").onclick = () => { hide(); costsUI.show(); };
+  $("setModelUsageLink").onclick = () => { hide(); costsUI.show(); };
 
   // ---------- Server ----------
   function renderServer() {
@@ -149,10 +151,76 @@ const settingsUI = (() => {
   async function loadProviders(fresh = false) {
     try { prov = await api("GET", "/api/providers" + (fresh ? "?fresh=1" : "")); provError = ""; syncModels(prov); }
     catch (err) { provError = err.message; }
-    if (open() && tab === "models") renderModels();
+    if (open() && tab === "models") { renderModels(); loadModelSelection(); }
   }
   // the model pickers (hire, profile) read PO.extraModels: keep it as the server has it after every change
   function syncModels(r) { if (r?.extraModels) PO.extraModels = r.extraModels; }
+
+  const modelScope = $("setModelScope"), modelSelect = $("setManualModel"), modelSave = $("setModelSave"), modelStatus = $("setModelStatus");
+  let selection, selectionOffice, selectionRequest = 0, selectionSaving = false;
+  const manualText = (key, args) => t(`ui.settings.models.manual.${key}`, args);
+  const selectedEmployee = () => selection?.employees.find((e) => e.id === modelScope.value);
+  const savedModel = () => modelScope.value ? selectedEmployee()?.manual : selection?.platform;
+  function updateModelSave() { modelSave.disabled = selectionSaving || !selection || modelSelect.value === (savedModel() ?? ""); }
+  function renderModelSelection() {
+    const scope = modelScope.value;
+    modelScope.replaceChildren(new Option(manualText("platform"), ""), ...selection.employees.map((e) => new Option(`${e.name} (${e.id})`, e.id)));
+    modelScope.value = selection.employees.some((e) => e.id === scope) ? scope : "";
+    const saved = savedModel();
+    const options = selection.models.map((m) => new Option(`${m.name} (${m.id})`, m.id));
+    if (saved && !selection.models.some((m) => m.id === saved)) {
+      const unavailable = new Option(manualText("offline", { model: saved }), saved);
+      unavailable.disabled = true;
+      options.unshift(unavailable);
+    }
+    modelSelect.replaceChildren(new Option(manualText("auto"), ""), ...options);
+    modelSelect.value = saved ?? "";
+    modelScope.disabled = modelSelect.disabled = selectionSaving;
+    const employee = selectedEmployee();
+    modelStatus.textContent = employee
+      ? manualText("employeePrimary", { model: modelName(employee.primary) || manualText("auto") })
+      : manualText("platformPrimary", { model: modelName(saved) || manualText("auto") });
+    updateModelSave();
+  }
+  async function loadModelSelection() {
+    if (selectionSaving) return;
+    const request = ++selectionRequest;
+    if (selectionOffice !== state.office || !selection) {
+      selectionOffice = state.office;
+      selection = undefined;
+      modelScope.replaceChildren();
+      modelSelect.replaceChildren();
+      modelScope.disabled = modelSelect.disabled = modelSave.disabled = true;
+      modelStatus.textContent = t("ui.settings.loading");
+    }
+    try {
+      const result = await api("GET", officeApi("/model-selection"));
+      if (request !== selectionRequest || selectionOffice !== state.office) return;
+      selection = result;
+      renderModelSelection();
+    } catch (err) {
+      if (request === selectionRequest) modelStatus.textContent = err.message;
+    }
+  }
+  modelScope.onchange = renderModelSelection;
+  modelSelect.onchange = updateModelSave;
+  $("setModelSelection").onsubmit = async (ev) => {
+    ev.preventDefault();
+    if (modelSave.disabled) return;
+    ++selectionRequest;
+    selectionSaving = true;
+    modelScope.disabled = modelSelect.disabled = modelSave.disabled = true;
+    const office = state.office;
+    try {
+      selection = await api("PUT", officeApi("/model-selection"), { employee: modelScope.value || undefined, model: modelSelect.value || null });
+      toast(t("ui.settings.saved"));
+    } catch (err) { toast(err.message); }
+    finally {
+      selectionSaving = false;
+      if (office === state.office) renderModelSelection();
+      else loadModelSelection();
+    }
+  };
   function stateText(p) {
     if (!p.installed && p.canInstall) return escapeHtml(t("ui.settings.models.state.missing"));
     const [code, ...rest] = String(p.detail || "").split(":");
@@ -210,7 +278,7 @@ const settingsUI = (() => {
       busy.add(`${id}:${name}`); renderModels();
       try { await fn(); } catch (err) { toast(err.message); }
       busy.delete(`${id}:${name}`);
-      if (open() && tab === "models") renderModels();
+      if (open() && tab === "models") { renderModels(); loadModelSelection(); }
     };
     if (act === "install") await run("install", async () => {
       const r = await api("POST", `/api/providers/${id}/install`);
@@ -247,6 +315,7 @@ const settingsUI = (() => {
     try { prov = await api("PUT", `/api/providers/${id}`, { enabled: el.checked }); syncModels(prov); toast(t("ui.settings.saved")); }
     catch (err) { toast(err.message); }
     renderModels();
+    loadModelSelection();
   });
   $("setShutdown").onclick = () => askShutdown();
 
@@ -254,7 +323,7 @@ const settingsUI = (() => {
   $("btnSettings").onclick = () => show();
   $("settingsClose").onclick = hide;
   modal.addEventListener("click", (ev) => { if (ev.target === modal) hide(); });
-  document.querySelectorAll("#settingsTabs button").forEach((b) => (b.onclick = () => { commit(); if (tab === "office") modeCtl.cancel(); tab = b.dataset.tab; render(); }));
+  document.querySelectorAll("#settingsTabs button").forEach((b) => (b.onclick = () => { commit(); if (tab === "office") modeCtl.cancel(); tab = b.dataset.tab; render(); if (tab === "models") loadModelSelection(); }));
   // Escape: the mode question first, then the modal (the shutdown card above it closes itself in app.js)
   document.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape" || !open()) return;
@@ -263,7 +332,9 @@ const settingsUI = (() => {
   // the office tab follows the office shown, its board (mode) and its costs (cap)
   let shownOffice = null;
   panelHooks.push((what, officeId) => {
-    if (!open() || tab !== "office" || (officeId && officeId !== state.office)) return;
+    if (!open() || (officeId && officeId !== state.office)) return;
+    if (tab === "models" && (what === "office" || what === "model_selection")) loadModelSelection();
+    if (tab !== "office") return;
     if (what === "office" && shownOffice !== state.office) { shownOffice = state.office; modeCtl.cancel(); } // another office: its own question
     if (what === "office" || what === "board" || what === "costs") renderOffice();
   });

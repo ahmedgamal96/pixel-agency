@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import type { Task } from "../server/board.js";
 import type { Quota } from "../server/quota.js";
+import { CHAT_IMAGE_MAX, type ImageInput } from "../server/chat-images.js";
 import { officeClient, telegramClient, type OfficeClient, type TelegramClient } from "./api.js";
 import type { Proposal } from "../server/org.js";
 import type { Capability } from "../server/capabilities.js";
@@ -46,7 +47,11 @@ const HELP = [
   "الأوامر:",
   "/status — حالة المكتب والمهام",
   "/employees — الفريق وأرقام الموظفين",
+  "/model — الموديلات المتاحة واختيار كل موظف",
+  "/model <all|id الموظف> <model-id|auto> — غيّر الموديل أو ارجع للإعداد السابق",
+  "/usage — توكنات كل موديل في المكتب النهاردة وآخر 7 أيام",
   "/chat <id الموظف> [رسالة] — افتح شات مباشر مع موظف",
+  "ابعت صورة أو screenshot جوّه الشات المفتوح، ومعاها سؤالك اختياريًا",
   "/endchat — اقفل وضع الشات المباشر",
   "/tasks [open|done] — آخر المهام، أو فلتر مفتوحة/خلصت",
   "/task <رقم المهمة> — التفاصيل وأزرار التشغيل والمراجعة",
@@ -61,9 +66,54 @@ const HELP = [
 
 const launchLabel = (launch: "started" | "queued" | "waiting") => ({ started: "بدأت", queued: "دخلت طابور الموظف", waiting: "هتبدأ بعد ما المهام اللي بتعتمد عليها تخلص" }[launch]);
 
-async function chatWith(deps: Deps, employee: Member, message: string, replyTo?: number) {
+async function sendLines(tg: TelegramClient, lines: string[]) {
+  let message = "";
+  for (const line of lines) {
+    if (message.length + line.length >= 3500) { await tg.send(message); message = ""; }
+    message += `${line}\n`;
+  }
+  await tg.send(message);
+}
+
+async function usageCommand(deps: Deps) {
+  const { byModel } = await deps.office.usage();
+  if (!byModel?.length) { await deps.tg.send("لسه مفيش استهلاك مسجّل للموديلات في المكتب ده."); return; }
+  const count = (n: number | null) => n == null ? "—" : n.toLocaleString("en-US");
+  const rows = byModel.map((m) => `${m.model || "موديل غير معروف"} · ${m.engine}${m.incomplete ? " *" : ""}\nالنهاردة ${count(m.today)}  |  آخر 7 أيام ${count(m.total)}\nInput ${count(m.input)}  |  Output ${count(m.output)} آخر 7 أيام`);
+  const notes = ["الأرقام بتعدّ التوكنات اللي المكتب سجّلها. الـ limit والـ reset بتوع الاشتراك في /status."];
+  if (byModel.some((m) => m.incomplete)) notes.push("* السجلات القديمة للموديل ده ممكن يكون فيها عدد توكنات ناقص.");
+  await sendLines(deps.tg, ["استهلاك الموديلات في المكتب", "", ...rows, "", ...notes]);
+}
+
+async function modelCommand(deps: Deps, args: string[]) {
+  if (!args.length) {
+    const { platform, models, employees } = await deps.office.models();
+    const team = employees.map((e) => `${e.name} (${e.id}) · ${e.primary ?? "Auto"}${e.manual ? " · اختيار خاص" : ""}`);
+    const available = models.map((m) => `${m.id} · ${m.provider}`);
+    const lines = [`المنصّة · ${platform ?? "Auto"}`, ...team, "", "الموديلات المتاحة", ...(available.length ? available : ["مفيش موديلات متصلة حاليًا"]), "", "/model <all|id الموظف> <model-id|auto>"];
+    await sendLines(deps.tg, lines);
+    return;
+  }
+  if (args.length !== 2) { await deps.tg.send("استخدم /model <all|id الموظف> <model-id|auto>. ابعت /model عشان تشوف الاختيارات."); return; }
+  const [scope, id] = args;
+  const employeeId = scope === "all" ? undefined : scope;
   try {
-    const result = await deps.office.chat(employee.id, message);
+    const result = await deps.office.setModel(id === "auto" ? null : id, employeeId);
+    const employee = result.employees.find((e) => e.id === employeeId);
+    const target = employee?.name ?? "المنصّة";
+    const primary = employee ? employee.primary : result.platform;
+    await deps.tg.send(`تم حفظ اختيار ${target}\nالموديل الأساسي · ${primary ?? "Auto"}\nالاختيارات الخاصة بالموظفين لها الأولوية. المهام الجديدة تستخدم الإعداد بعد الحفظ.`);
+  } catch (err) {
+    const issue = (err as Error).message;
+    await deps.tg.send(/^404\b/.test(issue) ? "الموظف مش موجود في المكتب ده. شوف الـ IDs من /model."
+      : /^400\b/.test(issue) ? "الموديل ده مش متاح. شوف الـ IDs المتصلة من /model."
+      : "المكتب مقدرش يحفظ الاختيار. ابعت /model وراجع الحالة الحالية.");
+  }
+}
+
+async function chatWith(deps: Deps, employee: Member, message: string, replyTo?: number, image?: ImageInput) {
+  try {
+    const result = image ? await deps.office.chat(employee.id, message, [image]) : await deps.office.chat(employee.id, message);
     const issue = result.issue === "busy" ? "مشغول بمهمة أو محادثة دلوقتي. جرّب تاني لما يفضى."
       : result.issue === "approval" ? "مستني إذن أو إجابة من واجهة المكتب. افتح شات الموظف من المكتب وراجع الطلب."
       : result.issue === "unanswered" ? "لسه مفيش رد مؤكد. راجع شات الموظف في المكتب." : undefined;
@@ -74,6 +124,29 @@ async function chatWith(deps: Deps, employee: Member, message: string, replyTo?:
   }
 }
 
+async function imageChat(deps: Deps, state: BotState, message: any) {
+  const replyTo = Number(message.message_id) || undefined;
+  const caption = String(message.caption ?? "").trim();
+  const command = /^\/chat(?:@\w+)?\s+(\S+)(?:\s+([\s\S]*))?$/.exec(caption);
+  const id = command ? command[1] : state.chatEmployee;
+  if (!id) { await deps.tg.send("افتح شات مع موظف الأول بـ /chat <id الموظف> وبعدين ابعت الصورة.", undefined, replyTo); return; }
+  const employee = (await deps.office.employees()).find((e) => e.id === id);
+  if (!employee) { await deps.tg.send("الموظف ده مش موجود. شوف الـ IDs من /employees.", undefined, replyTo); return; }
+  const file = Array.isArray(message.photo) ? [...message.photo].reverse().find((p) => p?.file_id && (p.file_size ?? 0) <= CHAT_IMAGE_MAX) : message.document;
+  if (!file?.file_id || (file.file_size ?? 0) > CHAT_IMAGE_MAX) {
+    await deps.tg.send("ابعت صورة حجمها لحد 5 MB.", undefined, replyTo);
+    return;
+  }
+  let image: ImageInput;
+  try { image = await deps.tg.downloadImage(file.file_id); }
+  catch {
+    await deps.tg.send("مقدرتش أقرأ الملف. جرّب تبعت الصورة تاني بصيغة PNG أو JPEG وحجم لحد 5 MB.", undefined, replyTo);
+    return;
+  }
+  state.chatEmployee = employee.id;
+  void chatWith(deps, employee, command ? command[2] ?? "" : caption, replyTo, image).catch(() => console.error("[bot] could not deliver image chat response"));
+}
+
 export async function handleUpdate(update: Update, deps: Deps): Promise<void> {
   const cq = update.callback_query;
   const chat = String(cq ? cq.message?.chat?.id ?? cq.from?.id : update.message?.chat?.id ?? "");
@@ -81,6 +154,7 @@ export async function handleUpdate(update: Update, deps: Deps): Promise<void> {
   if (deps.approverId && String((cq ?? update.message)?.from?.id ?? "") !== deps.approverId) return;
   const state = (deps.state ??= {});
   if (cq) return onButton(cq, deps, state);
+  if (update.message?.photo?.length || update.message?.document) return imageChat(deps, state, update.message);
   const text = String(update.message?.text ?? "").trim();
   if (!text) return;
   if (!text.startsWith("/") && state.awaitingActionNote !== undefined) {
@@ -114,6 +188,8 @@ export async function handleUpdate(update: Update, deps: Deps): Promise<void> {
   }
   if (text.startsWith("/")) state.awaitingNote = state.awaitingTeamNote = state.awaitingActionNote = undefined; // a command ends a pending note
   const [cmd, ...rest] = text.split(/\s+/);
+  if (cmd === "/model") return modelCommand(deps, rest);
+  if (cmd === "/usage") return usageCommand(deps);
   if (cmd === "/endchat") {
     state.chatEmployee = undefined;
     await deps.tg.send("الشات المباشر اتقفل. استخدم /chat لما تحب تكلّم موظف تاني.");

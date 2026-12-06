@@ -14,7 +14,12 @@ export async function startOffice({ employees, config = {}, files = {}, env = {}
   const bin = path.join(home, "bin"), cwd = path.join(home, "office");
   fs.mkdirSync(bin); fs.mkdirSync(cwd);
   fs.writeFileSync(path.join(bin, "codex"), `#!/usr/bin/env node
-if (process.argv[2] === "debug") process.exit(0);
+if (process.argv[2] === "--version") { console.log("codex-cli test"); process.exit(0); }
+if (process.argv[2] === "login") { console.log("Logged in for test"); process.exit(0); }
+if (process.argv[2] === "debug") {
+  console.log(JSON.stringify({ models: ["gpt-5", "gpt-5-mini"].map(slug => ({ slug, visibility: "list" })) }));
+  process.exit(0);
+}
 const a = process.argv.slice(2), i = a.findIndex((x) => x.startsWith("mcp_servers.office.url="));
 if (i >= 0) require("fs").writeFileSync(require("path").join(process.cwd(), "mcp.url"), JSON.parse(a[i].slice("mcp_servers.office.url=".length)));
 process.stdin.resume(); process.stdin.on("end", () => {

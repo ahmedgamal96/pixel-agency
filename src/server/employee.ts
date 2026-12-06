@@ -29,6 +29,9 @@ import { listSkills, listProjectSkills } from "./agents.js";
 import { claudeSession, readOnlySession } from "./integrations.js";
 import { fromClaudeRateLimit, fromClaudeUsage, fromCodexThread, claudeUsageDue } from "./quota.js";
 import type { CostKind } from "./ledger.js";
+import { mainModelUsage, modelUsageDelta, usageSnapshot, type ModelTokens, type ModelUsageSnapshot, type Tokens } from "./model-usage.js";
+import type { ImageInput } from "./chat-images.js";
+export type { ImageInput } from "./chat-images.js";
 
 export type Status = "idle" | "working" | "waiting" | "error" | "sick";
 
@@ -102,16 +105,9 @@ export interface ChatMessage {
   kind?: ToolKind;   // activity lines for a tool call: what sort of tool (the office canvas draws an icon)
 }
 
-export interface ImageInput {
-  media_type: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
-  data: string; // base64
-}
-
-export const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
-
 
 // What one finished turn spent, for the office's cost ledger (the running `cost` resets with the employee, the ledger never does).
-export interface Spend { cost: number; kind: CostKind; task?: number; model: string; engine: Engine; tokens?: { input: number; output: number; cached?: number } }
+export interface Spend { cost: number; kind: CostKind; task?: number; model: string; engine: Engine; tokens?: Tokens; models?: ModelTokens[] }
 
 export interface AskRequest {
   requestId: string;
@@ -224,8 +220,13 @@ export class Employee extends EventEmitter {
   private unanswered: SDKUserMessage[] = []; // delivered in the turn that is running now and not answered yet
   private turnOpen = false;                  // a delivered message has not had its result yet
   private turnEndWaiters: Array<() => void> = [];
-  private directChat?: { resolve: (reply: DirectChatResult) => void; switched: boolean };
+  private directChat?: { resolve: (reply: DirectChatResult) => void };
   private chatFallback?: { primary: string; model: string };
+  private chatSelection: { model: string; source: "employee" | "platform" | "configured" };
+  private chatSwitched = false;
+  private sideModel?: string;
+  private manualOverride?: string;
+  private executionModel?: { model: string | undefined };
   private recovered = false;
   private retry?: { key: string; replay: SDKUserMessage[]; timer: NodeJS.Timeout }; // a task turn that failed for a passing reason, tried again after a wait
   private retries = new Map<string, number>(); // session key -> retries used since its last good turn
@@ -238,7 +239,9 @@ export class Employee extends EventEmitter {
   // the turn's own cost is the difference to the last total seen for that session.
   private procPrev = 0;
   private procFirst = true;
-  private turnSpend?: { cost: number; tokens?: Spend["tokens"] };
+  private procUsage?: ModelUsageSnapshot;
+  private procResumed = false;
+  private turnSpend?: Pick<Spend, "cost" | "tokens" | "models">;
   private taskId?: number; // the board task being worked on, in a clean session of its own
   private taskQueue: Array<{ id: number; from?: Employee }> = [];
   private taskNotesSeen = new Map<number, number>(); // task id -> how many notes it had when this employee last began it
@@ -253,17 +256,18 @@ export class Employee extends EventEmitter {
   private autoQueue: Array<{ text: string; still?: () => boolean }> = []; // office messages (e.g. "discovery round") that wait for a free moment instead of cutting into a turn
   private digest: string[] = []; // board news for the project manager, handed over with the next message instead of costing a turn each
   private pendingRestart = false;       // new settings wait for the end of the running turn
-  private pendingEngineSwitch = false;
   private recapNext?: string;           // the chat session is new: the next chat message carries a recap of the chat (the reason)
   private compacting = false;
   private announced: Status = "idle"; // the status listeners last heard
 
-  constructor(public cfg: EmployeeConfig, private store: Store) {
+  constructor(public cfg: EmployeeConfig, private store: Store, private platformModel: () => string | undefined = () => undefined) {
     super();
     this.history = store.loadHistory(cfg.id);
     if (this.trimHistory()) store.saveHistory(cfg.id, this.history);
     this.sessionId = store.getSession(cfg.id);
-    this.chatFallback = store.getMeta(cfg.id, "chatFallback");
+    this.chatFallback = store.getMeta(cfg.id, "chatFallback") ?? undefined;
+    this.chatSelection = store.getMeta(cfg.id, "chatSelection") ?? { model: this.chatFallback?.primary ?? cfg.model ?? "", source: "configured" };
+    this.manualOverride = store.getMeta<string>(cfg.id, "manualModel") ?? undefined;
     this.cost = store.getMeta<number>(cfg.id, "cost") ?? 0;
     this.lastActivity = [...this.history].reverse().find((m) => m.role === "user" || m.role === "assistant")?.ts ?? 0;
     this.lastBossAt = [...this.history].reverse().find((m) => m.role === "user")?.ts ?? 0;
@@ -280,14 +284,32 @@ export class Employee extends EventEmitter {
     return [...this.pending.values()].map((p) => p.request);
   }
 
-  // The model the next or running turn uses: a board task a plan usage limit moved keeps its own model, all else the employee's.
+  get manualModel() { return this.manualOverride; }
+  get primaryModel() { return this.manualOverride ?? this.platformModel() ?? this.cfg.model; }
+
+  setManualModel(model: string | undefined) {
+    this.store.setMeta(this.cfg.id, "manualModel", model ?? null);
+    this.manualOverride = model;
+  }
+
+  private get chatModel() { return this.chatFallback?.model ?? (this.chatSelection.model || undefined); }
+
   get activeModel(): string | undefined {
     const key = this.runningFor ?? (this.taskId !== undefined ? `task:${this.taskId}` : undefined);
+    return this.runningFor && this.executionModel ? this.executionModel.model : this.modelFor(key);
+  }
+
+  private modelFor(key: string | undefined): string | undefined {
     const id = taskOf(key);
-    if (id !== undefined) return this.colleagues?.board().tasks.find((x) => x.id === id)?.model ?? this.cfg.model;
-    return key !== "side" && this.chatFallback?.primary === (this.cfg.model ?? "") ? this.chatFallback.model : this.cfg.model;
+    if (id !== undefined) {
+      const task = this.colleagues?.board().tasks.find((x) => x.id === id);
+      return (task?.model ?? task?.primaryModel ?? this.primaryModel) || undefined;
+    }
+    if (key === "side") return this.sideModel;
+    return key === "chat" || this.chatSelection.model === (this.primaryModel ?? "") ? this.chatModel : this.primaryModel;
   }
   get engine(): Engine { return engineOf(this.activeModel); }
+  private get activeEffort() { return this.activeModel === this.cfg.model ? this.cfg.effort : undefined; }
   private get running() { return !!this.q || !!this.cx; }
   get busy() { return this.status === "working" || this.status === "waiting"; }
   get currentTask() { return this.taskId; }
@@ -325,11 +347,15 @@ export class Employee extends EventEmitter {
   private dispatch(target: Target, text: string, o: { images?: ImageInput[]; files?: string[]; preamble?: boolean; ideaId?: number; digest?: boolean } = {}) {
     const key = target === "task" ? `task:${this.taskId}` : target;
     this.turnIdea = target === "chat" ? o.ideaId : undefined;
-    if (!this.turnOpen) this.applyPending();
+    if (!this.turnOpen) {
+      this.applyPending();
+      if (target === "chat") { this.syncChatModel(); this.chatSwitched = false; }
+      if (target === "side") this.sideModel = this.primaryModel;
+    }
     if (this.running && this.runningFor !== key) this.stopQuery();
     // the current state goes in the user message (not the instructions), so the cached prompt stays the same
     const digest = o.digest ? statusDigest(this.cfg.cwd, this.colleagues?.board().tasks) : "";
-    const msg = userMsg((o.preamble ? this.takePreamble() : "") + (digest ? digest + "\n\n" : "") + text, o.images);
+    const msg = userMsg((o.preamble || (target === "chat" && this.recapNext) ? this.takePreamble() : "") + (digest ? digest + "\n\n" : "") + text, o.images);
     if (o.files?.length) this.plain.set(msg, { text: "", files: o.files });
     if (!this.sick) this.setStatus("working");
     this.turnOpen = true;
@@ -362,7 +388,7 @@ export class Employee extends EventEmitter {
   }
 
   // Start a separate chat turn and resolve its exact reply. While a task is active, keep its instructions in its own session.
-  directMessage(text: string, signal: AbortSignal): Promise<DirectChatResult> {
+  directMessage(text: string, signal: AbortSignal, images?: ImageInput[]): Promise<DirectChatResult> {
     if (this.disposed || this.directChat || this.side || this.busy || this.sick || this.inMeeting || this.bossQueue.length || this.routeFor("boss") !== "chat") {
       return Promise.resolve({ reply: "", issue: "busy" });
     }
@@ -375,11 +401,11 @@ export class Employee extends EventEmitter {
       };
       const permission = () => finish({ reply: "", issue: "approval" });
       const timeout = () => finish({ reply: "", issue: "unanswered" });
-      this.directChat = { resolve: finish, switched: false };
+      this.directChat = { resolve: finish };
       if (signal.aborted) { timeout(); return; }
       this.once("ask", permission);
       signal.addEventListener("abort", timeout, { once: true });
-      try { this.send(text); }
+      try { this.send(text, false, images); }
       catch { timeout(); }
     });
   }
@@ -419,9 +445,11 @@ export class Employee extends EventEmitter {
       for (const b of items) this.taskTalk.push(`${t("server.meeting.boss")}: ${b.text}`);
       this.taskTurnHasBoss = true;
     }
-    const body = items.map((b) => b.text).filter(Boolean).join("\n\n");
+    const images = items.flatMap((b) => b.images ?? []);
+    const body = items.map((b) => b.text).filter(Boolean).join("\n\n")
+      || (images.length ? t("server.chatImagePrompt") : "");
     this.dispatch(target, ideaId ? this.ideaContext(ideaId) + "\n\n" + body : body, {
-      images: items.flatMap((b) => b.images ?? []), files: items.flatMap((b) => b.files ?? []), preamble: target === "chat", ideaId, digest: true,
+      images, files: items.flatMap((b) => b.files ?? []), preamble: target === "chat", ideaId, digest: true,
     });
     return true;
   }
@@ -508,6 +536,7 @@ export class Employee extends EventEmitter {
     const board = this.colleagues?.board();
     const k = board?.tasks.find((x) => x.id === id);
     if (!board || !k || k.status === "done" || k.owner !== this.cfg.id) return false;
+    if (k.primaryModel === undefined) board.markTask(id, { primaryModel: (k.session || k.model ? this.cfg.model : this.primaryModel) ?? "" });
     this.taskId = id;
     if (this.taskTalkFor !== id) { this.taskTalk = []; this.taskTalkFor = id; }
     this.setStatus("working"); // before the board hears about it: its listeners must find this employee busy
@@ -853,7 +882,6 @@ export class Employee extends EventEmitter {
   async applyConfig(cfg: EmployeeConfig) {
     const prev = this.cfg;
     const cosmetic = cfg !== prev && sameExcept(prev, cfg, ["color", "look", "autoRefresh", "refreshHours"]);
-    if (engineOf(cfg.model) !== engineOf(prev.model)) this.pendingEngineSwitch = true;
     this.cfg = cfg;
     if (!cosmetic) this.pendingRestart = true;
     if (!this.busy) this.applyPending();
@@ -865,22 +893,27 @@ export class Employee extends EventEmitter {
     void this.applyConfig(cfg);
   }
 
-  // At a turn boundary: settings that waited take effect.
-  private applyPending() {
-    if (this.pendingEngineSwitch) {
-      // another engine cannot continue this one's conversation: the chat starts afresh with a recap; memory and notebook carry over
-      this.pendingEngineSwitch = false;
-      this.chatFallback = undefined;
-      this.store.setMeta(this.cfg.id, "chatFallback", null);
-      this.pendingRestart = true;
-      if (this.sessionId) {
-        this.sessionId = undefined;
-        this.store.setSession(this.cfg.id, undefined);
-        this.recapNext = tt("server.recapWhy.engine", "the engine was changed");
-        this.push({ role: "system", text: tt("server.engineSwitched", "Engine changed: the next message starts a new session and carries a summary of this chat."), ts: Date.now() });
-      }
+  // Reuse a chat session only when it belongs to the engine selected for the next turn.
+  private syncChatModel() {
+    const next = this.primaryModel ?? "";
+    const source = this.manualOverride ? "employee" : this.platformModel() ? "platform" : "configured";
+    if (next === this.chatSelection.model && source === this.chatSelection.source) return;
+    const changedEngine = engineOf(this.chatModel) !== engineOf(next);
+    if (this.runningFor === "chat") this.stopQuery();
+    if (changedEngine && this.sessionId) {
+      this.sessionId = undefined;
+      this.store.setSession(this.cfg.id, undefined);
+      this.recapNext = tt("server.recapWhy.engine", "the engine was changed");
       this.context = 0;
     }
+    this.chatSelection = { model: next, source };
+    this.chatFallback = undefined;
+    this.store.setMeta(this.cfg.id, "chatFallback", null);
+    this.store.setMeta(this.cfg.id, "chatSelection", this.chatSelection);
+  }
+
+  // At a turn boundary: settings that waited take effect.
+  private applyPending() {
     if (!this.pendingRestart) return;
     this.pendingRestart = false;
     if (this.running) this.stopQuery();
@@ -980,6 +1013,7 @@ export class Employee extends EventEmitter {
 
   // Starts a process for one session (`key`): "chat", "task:<id>" or "side".
   private start(key: string) {
+    this.executionModel = { model: this.modelFor(key) };
     this.runningFor = key;
     this.claudeLimitRejected = false;
     if (this.carry.length) this.inbox.unshift(...this.carry.splice(0));
@@ -995,6 +1029,8 @@ export class Employee extends EventEmitter {
     const task = taskId !== undefined ? this.colleagues?.board().tasks.find((x) => x.id === taskId) : undefined;
     const resumeId = key === "side" ? undefined : taskId !== undefined ? task?.session : this.sessionId;
     this.procPrev = resumeId ? this.sessionTotals()[resumeId] ?? 0 : 0;
+    this.procResumed = !!resumeId;
+    this.procUsage = resumeId ? this.usageTotals()[resumeId] : undefined;
     this.procFirst = true;
     const integ = claudeSession(this.colleagues ? this.cfg.integrations : undefined, (id) => this.colleagues!.gatewayUrl(this, id)); // the integrations this employee was given: their servers, the read-only tools that need no question
     this.q = query({
@@ -1020,8 +1056,8 @@ export class Employee extends EventEmitter {
         disallowedTools: integ.denied.length ? integ.denied : undefined,
         mcpServers: this.colleagues || Object.keys(integ.servers).length ? { ...(this.colleagues ? { office: officeServer(this, this.colleagues) } : {}), ...integ.servers } : undefined,
         model: viaOpenRouter ? openrouterSlug(this.activeModel!) : this.activeModel,
-        // effort is a Claude setting; other models behind OpenRouter may reject it
-        effort: viaOpenRouter ? undefined : this.cfg.effort,
+        // A saved effort belongs to the configured model, and OpenRouter models may reject it.
+        effort: viaOpenRouter ? undefined : this.activeEffort,
         settingSources: this.cfg.settingSources ?? ["project"],
         extraArgs: this.cfg.chrome ? { chrome: null } : undefined,
         canUseTool: (toolName, input, opts) => this.canUseTool(toolName, input, opts),
@@ -1054,7 +1090,7 @@ export class Employee extends EventEmitter {
       const message = (err as Error)?.message ?? String(err);
       const msg = this.claudeLimitRejected ? `Claude subscription usage limit: ${message}` : message;
       this.claudeLimitRejected = false;
-      if (key === "chat" && this.onDirectChatLimit(msg)) return;
+      if (key === "chat" && !this.interrupting && this.onChatLimit(msg)) return;
       // a plan limit the SDK throws instead of reporting as a result: switch or park the task like on the result path
       const limitHit = taskOf(key) !== undefined && isUsageLimit(msg);
       if (limitHit && this.onUsageLimit(key, msg)) return;
@@ -1133,12 +1169,24 @@ export class Employee extends EventEmitter {
           this.cost += delta;
           this.store.setMeta(this.cfg.id, "cost", this.cost);
         }
-        this.turnSpend = { cost: delta };
+        const snapshot = usageSnapshot(m.modelUsage);
+        const measured = Object.values(snapshot).some((v) => v.input || v.output);
+        const model = this.model ?? this.activeModel ?? "";
+        const models = measured && (this.procUsage || !this.procResumed)
+          ? modelUsageDelta(snapshot, this.procUsage) : mainModelUsage(model, m.usage);
+        if (measured) {
+          this.procUsage = snapshot;
+          if (key !== "side" && m.session_id) this.rememberUsageTotal(m.session_id, snapshot);
+        }
+        if (this.engine === "openrouter") for (const item of models) {
+          if (!item.model.startsWith("openrouter:")) item.model = `openrouter:${item.model}`;
+        }
+        this.turnSpend = { cost: delta, ...(models.length ? { models } : {}) };
         // the plan's windows, when the CLI can tell (a plain HTTP call, no tokens), now and then
         if (this.engine === "claude" && claudeUsageDue()) this.q?.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET?.({ skipBehaviors: true }).then(fromClaudeUsage, () => {});
         // an API error (overloaded, 429, model not found) can end a turn as "success" with is_error: in a task session it is
         // worth a retry when it passes, and blocks the task when it does not
-        const detail = m.subtype === "success" ? ((taskOf(key) !== undefined || this.directChat) && m.is_error ? m.result || "error" : undefined)
+        const detail = m.subtype === "success" ? (m.is_error ? m.result || "error" : undefined)
           : "errors" in m && Array.isArray(m.errors) ? m.errors.join("; ") || m.subtype : m.subtype;
         const failure = detail && this.claudeLimitRejected ? `Claude subscription usage limit: ${detail}` : detail;
         this.claudeLimitRejected = false;
@@ -1172,7 +1220,7 @@ export class Employee extends EventEmitter {
       return;
     }
     this.interrupting = false;
-    if (key === "chat" && detail && !wasInterrupted && this.onDirectChatLimit(detail)) return;
+    if (key === "chat" && detail && !wasInterrupted && this.onChatLimit(detail)) return;
     if (!detail && key) this.retries.delete(key);
     if (detail && !wasInterrupted && !sessionLost && this.retryLater(key, detail)) return;
     if (detail && !wasInterrupted && sessionLost && key !== "side" && !this.recovered && (taskOf(key) !== undefined || this.sessionId)) {
@@ -1201,15 +1249,21 @@ export class Employee extends EventEmitter {
     if (this.pending.size === 0) this.settle();
   }
 
-  private onDirectChatLimit(detail: string): boolean {
-    if (!this.directChat || this.directChat.switched || !isUsageLimit(detail)) return false;
-    const primary = this.cfg.model ?? "", current = this.activeModel ?? primary;
-    const fallback = this.cfg.fallbackModel ?? defaultFallback(primary, activeModels());
+  private fallbackFor(primary: string) {
+    const fallback = this.cfg.fallbackModel;
+    if (fallback && fallback !== primary && (engineOf(fallback) !== engineOf(primary) || engineOf(primary) === engineOf(this.cfg.model))) return fallback;
+    return defaultFallback(primary, activeModels());
+  }
+
+  private onChatLimit(detail: string): boolean {
+    if (!this.turnOpen || this.chatSwitched || !isUsageLimit(detail)) return false;
+    const primary = this.chatSelection.model, current = this.activeModel ?? primary;
+    const fallback = this.fallbackFor(primary);
     const decision = decideFallback({ primary, current, fallback, quota: getQuota(), now: Date.now(), switches: 0 });
     if (decision.kind !== "switch" || decision.model === current) return false;
     const replay = this.unanswered.slice();
     const recap = this.chatRecap(tt("server.recapWhy.engine", "the engine was changed"));
-    this.directChat.switched = true;
+    this.chatSwitched = true;
     this.stopQuery(true);
     this.sessionId = undefined;
     this.store.setSession(this.cfg.id, undefined);
@@ -1232,9 +1286,9 @@ export class Employee extends EventEmitter {
     const k = board?.tasks.find((x) => x.id === id);
     if (!board || !k || k.status !== "doing" || k.owner !== this.cfg.id) return false;
     const now = Date.now();
-    const primary = this.cfg.model ?? "";
+    const primary = k.primaryModel ?? this.primaryModel ?? "";
     const from = this.activeModel ?? primary;
-    const d = decideFallback({ current: from, primary, fallback: this.cfg.fallbackModel ?? defaultFallback(primary, activeModels()), quota: getQuota(), now, switches: k.switches ?? 0 });
+    const d = decideFallback({ current: from, primary, fallback: this.fallbackFor(primary), quota: getQuota(), now, switches: k.switches ?? 0 });
     if (d.kind === "wait") { this.parkTask(board, k.id, d.until); this.parked = true; return false; }
     const replay = this.unanswered.slice();
     this.stopQuery(true);
@@ -1266,11 +1320,11 @@ export class Employee extends EventEmitter {
   private emitSpend(key?: string) {
     const s = this.turnSpend;
     this.turnSpend = undefined;
-    if (!s || (s.cost <= 0 && !s.tokens)) return;
+    if (!s || (s.cost <= 0 && !s.tokens && !s.models?.length)) return;
     const task = taskOf(key);
     const kind: CostKind = this.meetingTurn ? "meeting" : key === "side" ? "refresh"
       : task !== undefined ? (this.colleagues?.board().tasks.find((x) => x.id === task)?.kind === "discovery" ? "discovery" : "task") : "chat";
-    const spend: Spend = { cost: s.cost, kind, ...(task !== undefined ? { task } : {}), model: this.model ?? this.activeModel ?? "", engine: this.engine, ...(s.tokens ? { tokens: s.tokens } : {}) };
+    const spend: Spend = { ...s, kind, ...(task !== undefined ? { task } : {}), model: this.model ?? this.activeModel ?? "", engine: this.engine };
     this.emit("spend", spend);
   }
 
@@ -1281,6 +1335,16 @@ export class Employee extends EventEmitter {
     const keys = Object.keys(all);
     for (const k of keys.slice(0, Math.max(0, keys.length - 100))) delete all[k];
     this.store.setMeta(this.cfg.id, "sessionCost", all);
+  }
+
+  private usageTotals() { return this.store.getMeta<Record<string, ModelUsageSnapshot>>(this.cfg.id, "sessionModelUsage") ?? {}; }
+  private rememberUsageTotal(session: string, total: ModelUsageSnapshot) {
+    const all = this.usageTotals();
+    delete all[session];
+    all[session] = total;
+    const keys = Object.keys(all);
+    for (const key of keys.slice(0, Math.max(0, keys.length - 100))) delete all[key];
+    this.store.setMeta(this.cfg.id, "sessionModelUsage", all);
   }
 
   // Idle, unless something that waited starts right away: then the employee never shows as free in between
@@ -1308,7 +1372,7 @@ export class Employee extends EventEmitter {
         const started = Date.now();
         const fixedInteg = this.colleagues ? readOnlySession(this.cfg.integrations, (id) => this.colleagues!.gatewayUrl(this, id)) : [];
         const run = runCodexTurn({
-          cwd: this.cfg.cwd, prompt: prompt || "-", model: this.activeModel!, effort: this.cfg.effort, thread, persist: key !== "side", images: files,
+          cwd: this.cfg.cwd, prompt: prompt || "-", model: this.activeModel!, effort: this.activeEffort, thread, persist: key !== "side", images: files,
           extraMcp: fixedInteg,
           instructions: this.buildPrompt() + this.codexExtras(),
           sandbox: this.meetingTurn || mode === "plan" ? "read-only" : mode === "bypassPermissions" ? "full" : "workspace-write",

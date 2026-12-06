@@ -31,6 +31,7 @@ export interface OfficeSettings {
   sickness: boolean; // employees occasionally fall ill for a few minutes
   compactAtTokens: number; // a conversation is summarized in place once its context passes this size (0 = the model's own limit)
   taskSessions: boolean;   // every board task runs in a clean session of its own instead of the employee's ever-growing chat
+  manualModel?: string;
   multiOffice: boolean;
   offices: OfficeDef[];
   awakeWindow?: { from: string; to: string }; // local HH:MM; the Mac stays awake inside it (macOS caffeinate). Default 23:00–11:00
@@ -161,6 +162,7 @@ export function loadSettings(R: Root): OfficeSettings {
     // Claude Code accepts 100k at the least; anything lower would be ignored silently
     compactAtTokens: ((n) => (n > 0 ? Math.max(100000, n) : 0))(Number(process.env.PIXEL_OFFICE_COMPACT_AT ?? merged.compactAtTokens ?? 190000) || 0),
     taskSessions: merged.taskSessions !== false,
+    manualModel: typeof raw.manualModel === "string" ? raw.manualModel.trim() || undefined : undefined,
     multiOffice,
     offices,
     maxEmployees: ((n) => (Number.isInteger(n) && n > 0 ? n : 12))(Number(merged.maxEmployees)),

@@ -184,6 +184,9 @@
 .ctable tr.link:hover td { color: var(--accent); }
 .ctable .acc { color: var(--accent); font-weight: 600; }
 .ctable .dot { vertical-align: middle; }
+.cusage { overflow-x: auto; }
+.cusage .ctable th, .cusage .ctable td { text-align: end; }
+.cusage .ctable th:first-child, .cusage .ctable td:first-child { text-align: start; }
 .cnote { margin: 16px 0 0; line-height: 1.5; font-size: 11px; }
 
 /* ---------- status list (roster ☰) ---------- */
@@ -289,6 +292,7 @@
 
 /* Settings → Models: one card per engine */
 .prov-list { display: grid; gap: 12px; }
+.set-model-selection { margin-block-end: 14px; }
 .prov-card { --brand: var(--accent); display: grid; gap: 10px; background: var(--bg); border: 1px solid var(--line); border-left: 3px solid var(--line); border-radius: 12px; padding: 14px 16px; transition: border-color .15s; }
 .prov-card.prov-ok { border-left-color: var(--working); }
 .prov-card.prov-warn { border-left-color: var(--waiting); }

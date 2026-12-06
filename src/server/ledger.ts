@@ -1,6 +1,7 @@
 import path from "node:path";
 import { appendJsonLineSync, readJsonLines } from "./fsutil.js";
 import type { Engine } from "./providers.js";
+import type { ModelTokens, Tokens } from "./model-usage.js";
 
 // What the office spent, one line per finished turn. Unlike an employee's running total it never shrinks: a reset or a
 // fired employee leaves their lines here, so "what did today cost" stays true.
@@ -15,7 +16,17 @@ export interface CostLine {
   kind: CostKind;
   task?: number;
   cost: number; // USD; for Codex and Gemini an estimate from tokens and prices.ts (the ChatGPT plan bills nothing)
-  tokens?: { input: number; output: number; cached?: number };
+  tokens?: Tokens;
+  models?: ModelTokens[];
+}
+export interface ModelUsageRow {
+  engine: Engine;
+  model: string;
+  today: number | null;
+  input: number | null;
+  output: number | null;
+  total: number | null;
+  incomplete: boolean;
 }
 export interface Cap { daily: number; codexTokens: number } // 0 = off
 
@@ -25,6 +36,7 @@ export const dayKey = (ts: number) => { const d = new Date(ts); return `${d.getF
 const startOfDay = (ts: number) => { const d = new Date(ts); d.setHours(0, 0, 0, 0); return d.getTime(); };
 export const codexTokensOf = (l: CostLine) => (l.engine === "codex" && l.tokens ? l.tokens.input + l.tokens.output : 0);
 const round = (n: number) => Math.round(n * 1e6) / 1e6;
+const add = (value: number | null, tokens: number) => (value ?? 0) + tokens;
 
 export class Ledger {
   private file: string;
@@ -63,10 +75,23 @@ export class Ledger {
     for (let i = 0; i < days; i++) { const day = dayKey(from + i * 86400e3 + 12 * 3600e3); perDay.set(day, { day, cost: 0, codexTokens: 0 }); } // noon: safe across DST
     const emps = new Map<string, { emp: string; name: string; today: number; period: number; codexTokens: number }>();
     const tasks = new Map<number, { task: number; title: string; cost: number; codexTokens: number }>();
+    const models = new Map<string, ModelUsageRow>();
     const byKind: Record<CostKind, number> = { chat: 0, task: 0, refresh: 0, meeting: 0, discovery: 0 };
     for (const l of this.lines) {
       if (l.ts < from) continue;
       const tok = codexTokensOf(l);
+      for (const { model, tokens } of l.models?.length ? l.models : [{ model: l.model, tokens: l.tokens }]) {
+        const id = `${l.engine}:${model}`;
+        const row = models.get(id) ?? { engine: l.engine, model, today: null, input: null, output: null, total: null, incomplete: false };
+        if (tokens) {
+          const total = tokens.input + tokens.output;
+          row.input = add(row.input, tokens.input);
+          row.output = add(row.output, tokens.output);
+          row.total = add(row.total, total);
+          row.today = add(row.today, l.ts >= today ? total : 0);
+        } else row.incomplete = true;
+        models.set(id, row);
+      }
       const d = perDay.get(dayKey(l.ts));
       if (d) { d.cost += l.cost; d.codexTokens += tok; }
       const e = emps.get(l.emp) ?? { emp: l.emp, name: l.empName, today: 0, period: 0, codexTokens: 0 };
@@ -85,6 +110,7 @@ export class Ledger {
     return {
       today: t.cost, todayTokens: { codex: t.codexTokens },
       days: [...perDay.values()].map((d) => ({ ...d, cost: round(d.cost) })),
+      byModel: [...models.values()].sort((a, b) => (b.total ?? -1) - (a.total ?? -1) || a.model.localeCompare(b.model)),
       byEmployee: [...emps.values()].map((e) => ({ ...e, today: round(e.today), period: round(e.period) })).sort((a, b) => b.period - a.period || b.codexTokens - a.codexTokens),
       byTask: [...tasks.values()].map((k) => ({ ...k, cost: round(k.cost) })).sort((a, b) => b.cost - a.cost || b.codexTokens - a.codexTokens).slice(0, 15),
       byKind: Object.fromEntries(Object.entries(byKind).map(([k, v]) => [k, round(v)])) as Record<CostKind, number>,
