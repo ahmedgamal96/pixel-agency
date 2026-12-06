@@ -91,6 +91,13 @@ const costsUI = (() => {
     const empRows = emps.map((e) => `<tr><td><i class="dot" style="background:${escapeHtml(cur()?.employees.get(e.emp)?.color || "var(--idle)")}"></i> ${escapeHtml(e.emp === "_meeting" ? t("ui.costs.meetingSummary") : e.name || e.emp)}</td><td>${usd(e.today)}</td><td>${usd(e.period)}</td><td class="muted">${e.codexTokens ? fmtTokens(e.codexTokens) : ""}</td></tr>`).join("");
     const taskRows = (r.byTask || []).map((k) => `<tr class="link" data-task="${k.task}"><td><b class="acc">#${k.task}</b> ${escapeHtml(k.title || "")}</td><td>${usd(k.cost)}</td><td class="muted">${k.codexTokens ? fmtTokens(k.codexTokens) : ""}</td></tr>`).join("");
     const kinds = Object.entries(r.byKind || {}).filter(([, v]) => v > 0).map(([k, v]) => `<span class="chip">${escapeHtml(t(`ui.costs.kind.${k}`))} ${usd(v)}</span>`).join("");
+    const usage = r.byModel ?? [];
+    const usageColumns = ["model", "today", "input", "output", "total"].map((key) => `<th scope="col">${escapeHtml(t(`ui.costs.modelUsage.${key}`))}</th>`).join("");
+    const count = (n) => n == null ? "—" : n.toLocaleString(LOCALE_TAG);
+    const usageRows = usage.map((m) => `<tr>
+      <td><bdi>${escapeHtml(m.model || t("ui.costs.modelUsage.unknown"))}</bdi>${m.incomplete ? " *" : ""}<br><small class="muted">${escapeHtml(m.engine)}</small></td>
+      <td>${count(m.today)}</td><td>${count(m.input)}</td><td>${count(m.output)}</td><td><b>${count(m.total)}</b></td>
+    </tr>`).join("");
     host.innerHTML = `
       <div class="ctoday">
         <div class="ctop"><b>${usd(r.today)}</b> <span class="muted">${escapeHtml(daily ? t("ui.costs.todayOf", { cap: usd(daily) }) : t("ui.costs.todayNoCap"))}</span>${reached ? ` <span class="tag alert">${escapeHtml(t("ui.costs.stopped"))}</span>` : ""}</div>
@@ -98,6 +105,9 @@ const costsUI = (() => {
         ${codexToday || codexCap ? `<div class="ctop small"><span class="muted">Codex</span> <b>${fmtTokens(codexToday)}</b> <span class="muted">${escapeHtml(codexCap ? t("ui.costs.tokensOf", { cap: fmtTokens(codexCap) }) : t("ui.costs.tokens"))}</span></div>${codexCap ? fill(codexToday / codexCap) : ""}` : ""}
         ${reached ? `<small class="muted">${escapeHtml(t("ui.costs.stoppedHint"))}${reason ? ` (${escapeHtml(t(`ui.activity.capWhat.${reason === "codex" ? "codex" : "daily"}`))})` : ""}</small>` : ""}
       </div>
+      <h3 id="modelUsageHeading">${escapeHtml(t("ui.costs.modelUsage.title"))}</h3>
+      ${usageRows ? `<div class="cusage"><table class="ctable" aria-labelledby="modelUsageHeading"><thead><tr>${usageColumns}</tr></thead><tbody>${usageRows}</tbody></table></div>` : `<div class="muted">${escapeHtml(t("ui.costs.modelUsage.empty"))}</div>`}
+      <p class="muted cnote">${escapeHtml(t("ui.costs.modelUsage.hint"))}${usage.some((m) => m.incomplete) ? ` ${escapeHtml(t("ui.costs.modelUsage.partial"))}` : ""}</p>
       <form class="ccap" id="capForm">
         <label><span>${escapeHtml(t("ui.costs.capDaily"))}</span><input id="capDaily" type="number" min="0" step="any" value="${daily || 0}" /></label>
         <label><span>${escapeHtml(t("ui.costs.capCodex"))}</span><input id="capCodex" type="number" min="0" step="any" value="${codexCap || 0}" /></label>

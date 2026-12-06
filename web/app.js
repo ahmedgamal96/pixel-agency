@@ -150,6 +150,7 @@ function handle(m) {
     return;
   }
   if (m.type === "meeting" || m.type === "meeting_entry") { meetingUI.onMessage(m); return; }
+  if (m.type === "model_selection") { panelsChanged("model_selection", m.office); return; }
   if (m.type === "board") { const o = state.offices.get(m.office); if (o) { o.board = m.board; boardUI.refresh(m.office); if (m.office === state.office) renderIdeaCtx(); } panelsChanged("board", m.office); return; }
   // spend today and the daily cap; plan limits (global); one line of the office's activity log
   if (m.type === "costs") { const o = state.offices.get(m.office); if (o) o.costs = { today: m.today, todayTokens: m.todayTokens, cap: m.cap }; panelsChanged("costs", m.office); return; }
@@ -769,8 +770,10 @@ input.addEventListener("input", autoGrow);
 // ---- pasted / dropped images, sent along with the next message (chat and meeting panels share this) ----
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const MAX_SIDE = 2000;
+const MAX_IMAGE_BYTES = 5_000_000;
 function makeAttachments(inputEl, hostEl, dropEl, canDrop = () => true) {
   const list = []; // { media_type, data (base64), url (data URL for the preview) }
+  let generation = 0;
   const render = () => {
     hostEl.innerHTML = "";
     hostEl.hidden = list.length === 0;
@@ -784,11 +787,23 @@ function makeAttachments(inputEl, hostEl, dropEl, canDrop = () => true) {
   };
   // Reads an image file, shrinking very large ones so the payload stays small; gifs are kept as-is.
   const addFile = (file) => {
-    if (!IMAGE_TYPES.includes(file.type) || list.length >= 10) return;
+    if (!canDrop()) return;
+    if (!IMAGE_TYPES.includes(file.type)) { toast(t("ui.chat.attachInvalid")); return; }
+    const addedTo = generation;
     const reader = new FileReader();
+    reader.onerror = () => { if (addedTo === generation) toast(t("ui.chat.attachInvalid")); };
     reader.onload = () => {
       const url = reader.result;
-      const done = (u, type) => { list.push({ media_type: type, data: u.slice(u.indexOf(",") + 1), url: u }); render(); inputEl.focus(); };
+      const done = (u, type) => {
+        if (addedTo !== generation) return;
+        const data = u.slice(u.indexOf(",") + 1);
+        const bytes = data.length * 0.75 - (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0);
+        if (list.length >= 10 || bytes > MAX_IMAGE_BYTES || list.reduce((sum, image) => sum + image.data.length, data.length) > 20 * 1024 * 1024) {
+          toast(t("ui.chat.attachLimit"));
+          return;
+        }
+        list.push({ media_type: type, data, url: u }); render(); inputEl.focus();
+      };
       if (file.type === "image/gif") return done(url, file.type);
       const img = new Image();
       img.onload = () => {
@@ -800,7 +815,7 @@ function makeAttachments(inputEl, hostEl, dropEl, canDrop = () => true) {
         const type = file.type === "image/png" ? "image/png" : "image/jpeg";
         done(c.toDataURL(type, 0.9), type);
       };
-      img.onerror = () => done(url, file.type);
+      img.onerror = () => { if (addedTo === generation) toast(t("ui.chat.attachInvalid")); };
       img.src = url;
     };
     reader.readAsDataURL(file);
@@ -815,12 +830,16 @@ function makeAttachments(inputEl, hostEl, dropEl, canDrop = () => true) {
   dropEl.addEventListener("dragleave", () => dropEl.classList.remove("dragover"));
   dropEl.addEventListener("drop", (ev) => { ev.preventDefault(); dropEl.classList.remove("dragover"); [...ev.dataTransfer.files].forEach(addFile); });
   return {
+    addFile,
     get length() { return list.length; },
-    clear() { if (list.length) { list.length = 0; render(); } },
+    clear() { generation++; if (list.length) { list.length = 0; render(); } },
     take() { const out = list.map(({ media_type, data }) => ({ media_type, data })); list.length = 0; render(); return out; },
   };
 }
 const chatAttachments = makeAttachments(input, $("chatAttach"), $("chat"), () => !!state.selected);
+const imagePicker = $("chatImagePicker");
+$("btnChatImage").onclick = () => imagePicker.click();
+imagePicker.onchange = () => { [...imagePicker.files].forEach(chatAttachments.addFile); imagePicker.value = ""; };
 
 let lastSend = null; // the last idea message, to give the text back if the server refuses it
 $("chatForm").onsubmit = (ev) => {

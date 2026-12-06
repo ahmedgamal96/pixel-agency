@@ -5,6 +5,21 @@ import path from "node:path";
 
 const dist = path.resolve(import.meta.dirname, "..", "dist", "server");
 const { isUsageLimit, decideFallback, defaultFallback } = await import(path.join(dist, "fallback.js"));
+const { mainModelUsage, modelUsageDelta, usageSnapshot } = await import(path.join(dist, "model-usage.js"));
+
+{
+  const before = usageSnapshot({ "claude-sonnet": { inputTokens: 80, outputTokens: 32, cacheReadInputTokens: 60, cacheCreationInputTokens: 8 } });
+  const after = usageSnapshot({ "claude-sonnet": { inputTokens: 110, outputTokens: 40, cacheReadInputTokens: 80, cacheCreationInputTokens: 12 }, "claude-haiku": { inputTokens: 30, outputTokens: 10 } });
+  assert.deepEqual(modelUsageDelta(after, before), [
+    { model: "claude-sonnet", tokens: { input: 54, output: 8, cached: 20 } },
+    { model: "claude-haiku", tokens: { input: 30, output: 10, cached: 0 } },
+  ]);
+  assert.deepEqual(modelUsageDelta(after, after), []);
+  assert.deepEqual(modelUsageDelta(before, after), modelUsageDelta(before), "a reset starts a fresh snapshot");
+  assert.deepEqual(mainModelUsage("claude-sonnet", { input_tokens: 8, output_tokens: 3, cache_read_input_tokens: 10 }), [
+    { model: "claude-sonnet", tokens: { input: 18, output: 3, cached: 10 } },
+  ]);
+}
 
 // usage limit vs other errors
 for (const s of ["5-hour limit reached ∙ resets 3pm", "Weekly limit reached ∙ resets Mon 5pm", "Opus limit reached ∙ resets 9pm", "You've hit your limit · resets 5pm", "You've hit your usage limit. Try again in 3 hours.", "Claude usage limit reached. Your limit will reset at 5pm"])
@@ -78,11 +93,35 @@ fake("gemini",
 const { Employee } = await import(path.join(dist, "employee.js"));
 const { Store } = await import(path.join(dist, "store.js"));
 const { Board } = await import(path.join(dist, "board.js"));
+const { Ledger } = await import(path.join(dist, "ledger.js"));
 const { initRuntime } = await import(path.join(dist, "runtime.js"));
 const { Translator, loadLocale } = await import(path.join(dist, "i18n.js"));
 initRuntime({ offices: [], taskSessions: true }, new Translator(loadLocale("en").data));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const calls = (name) => { const f = path.join(home, name + ".count"); return fs.existsSync(f) ? Number(fs.readFileSync(f, "utf8")) : 0; };
+
+{
+  const dir = fs.mkdtempSync(path.join(home, "model-ledger-"));
+  const ledger = new Ledger(dir);
+  const now = new Date();
+  now.setHours(15, 0, 0, 0);
+  const old = new Date(now);
+  old.setDate(old.getDate() - 1);
+  const base = { emp: "e1", empName: "Test", kind: "chat", cost: 0.1 };
+  ledger.add({ ...base, ts: +old, engine: "claude", model: "sonnet" });
+  ledger.add({ ...base, ts: +now - 2, engine: "claude", model: "sonnet", models: [
+    { model: "sonnet", tokens: { input: 100, output: 20, cached: 30 } },
+    { model: "haiku", tokens: { input: 35, output: 5 } },
+  ] });
+  ledger.add({ ...base, ts: +now - 1, engine: "codex", model: "gpt-5", tokens: { input: 90, output: 4, cached: 10 } });
+  const report = new Ledger(dir).summary(7, () => undefined, +now);
+  assert.deepEqual(report.byModel.map(m => [m.model, m.today, m.input, m.output, m.total, m.incomplete]), [
+    ["sonnet", 120, 100, 20, 120, true], ["gpt-5", 94, 90, 4, 94, false], ["haiku", 40, 35, 5, 40, false],
+  ]);
+  assert.equal(report.today, 0.2, "a multi-model turn is charged once in the cost ledger");
+  assert.equal(report.todayTokens.codex, 94);
+  assert.equal(ledger.summary(1, () => undefined, +now).byModel[0].incomplete, false);
+}
 
 async function runTask(env, until, settleMs) {
   for (const n of ["codex", "gemini"]) { fs.rmSync(path.join(home, n + ".count"), { force: true }); delete process.env[n.toUpperCase() + "_FAILS"]; }
@@ -157,12 +196,14 @@ async function thrownLimit(fallbackModel) {
 {
   const dir = fs.mkdtempSync(path.join(home, "claude-limit-"));
   const board = new Board(dir);
-  const e = new Employee({ id: "e1", officeId: "o1", name: "Test", role: "dev", color: "#fff", look: {}, systemPrompt: "-", cwd: dir, model: "claude-opus-5-5", fallbackModel: "gpt-5" }, new Store(dir));
+  let platformModel = "claude-opus-5-5";
+  const e = new Employee({ id: "e1", officeId: "o1", name: "Test", role: "dev", color: "#fff", look: {}, systemPrompt: "-", cwd: dir, model: "gpt-5-mini", fallbackModel: "gpt-5" }, new Store(dir), () => platformModel);
   e.setColleagues({ list: () => [e], board: () => board, launch: () => "started", discoveryBlock: () => undefined, autoMoveBlock: () => undefined, countDiscovery() {}, capBlock: () => undefined, mcpUrl: () => "http://127.0.0.1:1/mcp" });
   const start = e.start.bind(e);
   e.start = (key) => {
     if (e.engine !== "claude") return start(key);
     e.runningFor = key;
+    platformModel = "gpt-5-mini"; // a manual change during the Claude turn must leave its fallback policy intact
     e.handle({ type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "five_hour", resetsAt: Math.floor(Date.now() / 1000) + 3600 } }, key);
     e.handle({ type: "result", subtype: "error_during_execution", is_error: true, duration_ms: 1, errors: ["429 Too Many Requests"] }, key);
   };
@@ -170,9 +211,27 @@ async function thrownLimit(fallbackModel) {
   e.startTask(k.id);
   try {
     for (let i = 0; i < 30 && !e.history.some((m) => m.role === "assistant" && m.text === "ok"); i++) await sleep(100);
+    assert.equal(board.tasks[0].primaryModel, "claude-opus-5-5");
     assert.equal(board.tasks[0].model, "gpt-5");
     assert.equal(board.tasks[0].switches, 1);
     assert.ok(e.history.some((m) => m.role === "assistant" && m.text === "ok"));
+  } finally { await e.dispose(); }
+}
+// A new chat switches engine at the turn boundary. A private selection survives reloading and wins over the platform.
+{
+  const dir = fs.mkdtempSync(path.join(home, "manual-chat-"));
+  const cfg = { id: "e1", officeId: "o1", name: "Test", role: "dev", color: "#fff", look: {}, systemPrompt: "-", cwd: dir, model: "gpt-5" };
+  const store = new Store(dir);
+  const platform = () => "gemini-2.5-flash";
+  const e = new Employee(cfg, store, platform);
+  try {
+    assert.equal((await e.directMessage("First", AbortSignal.timeout(5000))).model, "gemini-2.5-flash");
+    e.setManualModel("gpt-5-mini");
+    assert.equal((await e.directMessage("Second", AbortSignal.timeout(5000))).model, "gpt-5-mini");
+    const reloaded = new Employee(cfg, new Store(dir), platform);
+    assert.equal(reloaded.primaryModel, "gpt-5-mini");
+    reloaded.setManualModel(undefined);
+    assert.equal(reloaded.primaryModel, "gemini-2.5-flash");
   } finally { await e.dispose(); }
 }
 // Codex that dies with the limit only on stderr (no JSON event): the runner passes the stderr line on as the turn's error

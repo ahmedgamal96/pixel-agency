@@ -86,6 +86,8 @@
     <div class="chat-attach" id="chatAttach" hidden></div>
     <div class="offline-note" data-i18n="ui.chat.offlineNote"></div>
     <form class="chat-foot" id="chatForm">
+      <input id="chatImagePicker" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden />
+      <button class="chat-image-button" type="button" id="btnChatImage" data-i18n-title="ui.chat.attachImage" data-i18n-aria="ui.chat.attachImage">📎</button>
       <textarea id="chatInput" rows="1" data-i18n-ph="ui.chat.placeholder"></textarea>
       <button type="submit" id="btnSend" title="Enter">➤</button>
     </form>
@@ -308,6 +310,17 @@
         </div>
       </section>
       <section class="set-pane" data-pane="models" hidden>
+        <form id="setModelSelection" class="prov-card set-model-selection">
+          <strong data-i18n="ui.settings.models.manual.title"></strong>
+          <small class="muted" data-i18n="ui.settings.models.manual.hint"></small>
+          <div class="prov-key">
+            <label><span data-i18n="ui.settings.models.manual.scope"></span><select id="setModelScope" disabled></select></label>
+            <label><span data-i18n="ui.settings.models.manual.model"></span><select id="setManualModel" disabled></select></label>
+            <button id="setModelSave" class="btn small primary" type="submit" data-i18n="ui.settings.models.manual.save" disabled></button>
+          </div>
+          <small id="setModelStatus" class="muted" role="status"></small>
+        </form>
+        <div class="actions"><button class="link-btn" type="button" id="setModelUsageLink" data-i18n="ui.costs.modelUsage.title"></button></div>
         <p class="muted set-intro" data-i18n="ui.settings.models.intro"></p>
         <div class="prov-list" id="provList"></div>
       </section>

@@ -64,6 +64,28 @@ const cb = (data, chat = 42) => ({ update_id: 1, callback_query: { id: "cq1", da
 const msg = (text, chat = 42) => ({ update_id: 2, message: { message_id: 3, text, chat: { id: chat }, from: { id: chat } } });
 const named = (list, name) => list.filter((c) => c[0] === name);
 
+{
+  const { calls, deps } = fakes([]);
+  const selection = { platform: "gpt-5", models: [{ id: "gpt-5", provider: "codex" }], employees: [{ id: "sara", name: "Sara", primary: "gpt-5", manual: null }] };
+  deps.office.models = async () => selection;
+  deps.office.setModel = async (...args) => { calls.office.push(args); return selection; };
+  await handleUpdate(msg("/model"), deps);
+  await handleUpdate(msg("/model all gpt-5"), deps);
+  await handleUpdate(msg("/model sara auto"), deps);
+  await handleUpdate(msg("/model all auto", 999), deps);
+  assert.deepEqual(calls.office, [["gpt-5", undefined], [null, "sara"]]);
+  assert.match(calls.tg[0][1], /gpt-5 · codex/);
+}
+
+{
+  const { calls, deps } = fakes([]);
+  deps.office.usage = async () => ({ byModel: [{ model: "claude-sonnet", engine: "claude", today: 900, total: 1200, input: 1100, output: 100, incomplete: true }] });
+  await handleUpdate(msg("/usage"), deps);
+  assert.match(calls.tg[0][1], /claude-sonnet.*\*\n.*900.*1,200/);
+  await handleUpdate(msg("/usage", 999), deps);
+  assert.equal(calls.tg.length, 1);
+}
+
 // The private bot keeps a direct conversation without creating a board task.
 {
   const { calls, deps } = fakes([]);
@@ -75,6 +97,22 @@ const named = (list, name) => list.filter((c) => c[0] === name);
   assert.deepEqual(named(calls.office, "chat"), [["chat", "sara", "Hi Sara"], ["chat", "sara", "Follow-up"]]);
   assert.equal(named(calls.office, "addTask").length, 0);
   assert.ok(named(calls.tg, "send").some((c) => c[1].includes("Employee reply") && c[3] === 3));
+}
+
+{
+  const { calls, deps } = fakes([]);
+  const image = { media_type: "image/png", data: "test-image" };
+  const downloaded = [];
+  deps.tg.downloadImage = async (id) => { downloaded.push(id); return image; };
+  const photo = (chat, caption) => ({ update_id: 3, message: { message_id: 11, chat: { id: chat }, from: { id: chat }, caption, photo: [{ file_id: "small" }, { file_id: "large" }] } });
+  await handleUpdate(photo(42), deps);
+  assert.match(calls.tg[0][1], /\/chat/);
+  await handleUpdate(photo(999, "/chat sara"), deps);
+  assert.deepEqual(downloaded, []);
+  await handleUpdate(photo(42, "/chat sara Read the code"), deps);
+  await handleUpdate({ update_id: 4, message: { message_id: 12, chat: { id: 42 }, from: { id: 42 }, document: { file_id: "full-screenshot" } } }, deps);
+  assert.deepEqual(downloaded, ["large", "full-screenshot"]);
+  assert.deepEqual(named(calls.office, "chat"), [["chat", "sara", "Read the code", [image]], ["chat", "sara", "", [image]]]);
 }
 
 // Review Focus 4: another chat -> nothing at all

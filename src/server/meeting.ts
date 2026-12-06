@@ -4,6 +4,7 @@ import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { Employee, ImageInput } from "./employee.js";
 import type { Store } from "./store.js";
 import { t } from "./runtime.js";
+import { mainModelUsage, modelUsageDelta, usageSnapshot } from "./model-usage.js";
 
 export interface MeetingEntry {
   ts: number;
@@ -196,14 +197,17 @@ export class Meeting extends EventEmitter {
   // A small one-shot model call with no tools; the result is a summary plus follow-up tasks per person.
   private async summarize() {
     const names = this.people.map((e) => e.cfg.name).join(", ");
+    const model = "claude-haiku-4-5";
     const q = query({
       prompt: t("server.meeting.summaryPrompt", { topic: this.topic || t("server.meeting.untitled"), names, transcript: this.plainTranscript() }),
-      options: { cwd: this.cwd, model: "claude-haiku-4-5", tools: [], maxTurns: 1, persistSession: false, settingSources: [], systemPrompt: t("server.meeting.summarySystem") },
+      options: { cwd: this.cwd, model, tools: [], maxTurns: 1, persistSession: false, settingSources: [], systemPrompt: t("server.meeting.summarySystem") },
     });
     let out = "";
     for await (const m of q) if (m.type === "result") {
       if (m.subtype === "success") out = m.result;
-      if (m.total_cost_usd > 0) this.emit("cost", m.total_cost_usd, "claude-haiku-4-5"); // the office's ledger counts the summary too
+      const measured = modelUsageDelta(usageSnapshot(m.modelUsage));
+      const models = measured.length ? measured : mainModelUsage(model, m.usage);
+      if (m.total_cost_usd > 0 || models.length) this.emit("cost", m.total_cost_usd, model, models);
     }
     const json = out.match(/\{[\s\S]*\}/);
     let parsed: { summary?: unknown; tasks?: unknown } = {};
