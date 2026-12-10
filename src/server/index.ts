@@ -1,3 +1,4 @@
+import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
@@ -20,15 +21,16 @@ import { teamStats, validateProposal, type Proposal, type ScheduleSpec, type Cha
 import { listCapabilities, applyCapabilities, canStaffOffice, hasHrCapability, HR_CAPABILITY, metaCapabilities } from "./capabilities.js";
 import { officeToolDefs, type RequestIn } from "./office-tools.js";
 import { decide, due as dueActions, start as startAction, finish as finishAction, recover, isMetaAction, unconfirmedDelivery, UNCONFIRMED_DELIVERY, MAX_TRIES, type Action } from "./approvals.js";
-import { officeMetaConfig, metaAccount, metaClient, runPublish, insightsReport, strip as stripToken, type MetaConfig, type PublishPayload, type Published, type PostRef, type InsightsReport } from "./meta.js";
+import { checkMeta, officeMetaConfig, metaAccount, metaClient, runPublish, insightsReport, strip as stripToken, type MetaConfig, type PublishPayload, type Published, type PostRef, type InsightsReport } from "./meta.js";
 import { mergeFetched, windowOpen, lastCustomerId, type Thread } from "./inbox.js";
 import { initSkills, skillCatalog, viewOfSkill, skillById, previewSkill, installSkill, uninstallSkill, installedIds } from "./skills.js";
 import { CATEGORIES, initIntegrations, listIntegrations, saveIntegration, checkIntegration, removeIntegration, entryOf, startOAuth, finishOAuth, addCustom, gateway, setOwnClient } from "./integrations.js";
 import { CLAUDE_MODELS, PROVIDERS, activeModels, engineOf, isActiveModel, initProviders, providersReady, providerStatuses, updateProvider, installProvider, loginProvider, refreshProvider, canInstall, canLogin, type ProviderId } from "./providers.js";
 import { createGuard, isLoopbackHost } from "./security.js";
+import { dashboardAuthorized, dashboardLocal, openDashboardSession } from "./admin-session.js";
 import { acquireLock } from "./lock.js";
 import { writeFileAtomicSync, readJsonSafe, writeJsonAtomicSync } from "./fsutil.js";
-import { dueSchedules, parseWhen, type Schedule } from "./schedules.js";
+import { dueSchedules, nextRun, parseWhen, type Schedule } from "./schedules.js";
 import { Ledger, dayKey, type Cap } from "./ledger.js";
 import { initPrices, pricesFile, customPrices, parsePrices, saveCustomPrices, DEFAULT_PRICES } from "./prices.js";
 import { EventLog, type OfficeEvent } from "./events.js";
@@ -38,6 +40,14 @@ import { RunLog, sessionTranscript, type RunStatus } from "./runs.js";
 import { getQuota, onQuota } from "./quota.js";
 import type { Spend } from "./employee.js";
 import type { ModelTokens } from "./model-usage.js";
+import { QualityOffice } from "./quality-office.js";
+import { SkillScout, cleanAdaptation, installedSource, mergeUpstream, type Need } from "./skill-scout.js";
+import { normalizeSource, sourceKey, type SkillSource } from "./skill-sources.js";
+import { installScoutedSkill } from "./skill-install.js";
+import { ClientOffice, clientRootPath, type Client } from "./clients.js";
+import { checkClientPath } from "./client-guard.js";
+import { lintSkill, officeSkillText } from "./skills-lib.js";
+import { readLessons, examplePaths } from "./lessons.js";
 
 const R = rootFromEnv();
 // Global mode sets itself up on first run; project mode expects `pixel-office init`.
@@ -105,6 +115,10 @@ interface OfficeRt {
   employees: Map<string, Employee>;
   meeting?: Meeting; // the running meeting, or the one that just ended (kept until the panel is closed)
   board: Board;      // shared notebook + task list
+  quality: QualityOffice;
+  scout: SkillScout;
+  clients: ClientOffice;
+  nextClientScan?: number;
   ledger: Ledger;    // costs.jsonl: what every turn spent, never reset
   events: EventLog;  // events.jsonl: the activity feed
   runs: RunLog;      // runs.jsonl: one line per finished task run
@@ -219,6 +233,14 @@ function storeFor(def: OfficeDef): Store {
 
 const colleaguesOf = (o: OfficeRt) => ({
   list: () => [...o.employees.values()], board: () => o.board, launch: (k: Task, from: Employee) => launch(o, k, from),
+  clients: o.clients, clientProblem: (task: Task, employee: Employee) => clientProblem(o, task.client, employee),
+  clientContext: (id: string) => [
+    o.clients.text(id, "client.md"), o.clients.text(id, "preferences.md"), o.clients.text(id, "lessons.md"),
+  ].filter(Boolean).map(x => x.slice(0, 20_000)).join("\n\n"),
+  quality: o.quality, scout: o.scout, skillNeeds: () => scoutNeeds(o),
+  proposeImport: (by: Employee, input: ScoutImport) => proposeScouted(o, by, input),
+  proposeUpdate: (by: Employee, input: ScoutUpdate) => proposeScoutedUpdate(o, by, input),
+  qualityCwd: () => o.def.cwd,
   capBlock: () => (capReached(o) ? capText(o) : undefined),
   discoveryBlock: () => {
     if (capReached(o)) return capText(o);
@@ -239,7 +261,7 @@ const colleaguesOf = (o: OfficeRt) => ({
   request: (self: Employee, r: RequestIn) => request(o, self, r),
   inbox: () => loadInbox(o).threads,
   insights: (days: number) => insightsOf(o, days),
-  myRequests: (self: Employee, status?: Action["status"]) => loadActions(o).actions.filter((a) => a.by === self.cfg.id && (!status || a.status === status)),
+  myRequests: (self: Employee, status?: Action["status"]) => loadActions(o).actions.filter((a) => a.by === self.cfg.id && (self.clientTask ? a.client === self.clientTask : !a.client) && (!status || a.status === status)),
   stats: (days: number) => teamStats(o.board.tasks, [...o.employees.values()].map((e) => ({ id: e.cfg.id, name: e.cfg.name, department: e.cfg.department, lastActivity: e.lastActivity })), Date.now(), days, isParkNote),
 });
 
@@ -271,6 +293,15 @@ const founderOf = (o: OfficeRt) => [...o.employees.values()].find((e) => e.cfg.f
 const orgCtx = (o: OfficeRt, pending: Proposal[]) => ({
   employeeIds: [...o.employees.keys()], headcount: o.employees.size, max: settings.maxEmployees, pending,
   founderId: founderOf(o)?.cfg.id, capabilities: capabilitiesNow(o), knownModel: (m: string) => !!pickModel(m),
+  sources: settings.skillSources,
+  knownClient: (id: string) => o.clients.get(id)?.status === "active",
+  clientFolder: (folder: string) => o.clients.identity(folder),
+  knownSource: (remote: { repo: string; path: string }) => o.quality.library().some(s => {
+    const installed = installedSource(s);
+    return !!installed && sourceKey(installed) === sourceKey(remote);
+  }),
+  knownSkill: (name: string) => o.quality.library().some(s => s.name === name),
+  sketchedSkill: (name: string) => o.quality.library().some(s => s.name === name && s.criteria.length > 0),
 });
 function canSubmitHrProposal(o: OfficeRt, author: Employee | undefined, p: Pick<Proposal, "kind" | "target" | "hire" | "change">): boolean {
   if (!author || !hasHrCapability(author.cfg) || (p.kind !== "hire" && p.kind !== "edit")) return false;
@@ -280,8 +311,67 @@ function canSubmitHrProposal(o: OfficeRt, author: Employee | undefined, p: Pick<
   return requested?.includes(HR_CAPABILITY) !== true;
 }
 
+type ScoutImport = { source: string; path: string; sha: string; adapted: string; assign: string[]; exam?: unknown; reason: string };
+type ScoutUpdate = { name: string; sha: string; adapted: string; reason: string };
+
+function scoutNeeds(o: OfficeRt): Need[] {
+  const needs: Need[] = [...o.scout.wants()];
+  const goal = readGoal(o).trim();
+  if (goal) needs.push({ text: goal.slice(0, 500), from: "goal", weight: 3 });
+  for (const member of o.employees.values()) if (!member.cfg.founder && member.cfg.role) {
+    needs.push({ text: member.cfg.role + (member.cfg.department ? " · " + member.cfg.department : ""), from: "role", weight: 2 });
+  }
+  for (const l of o.quality.listLessons().slice(0, 12)) needs.push({ text: l.note.slice(0, 400), from: "lesson", weight: 2 });
+  const failed = new Map<string, number>();
+  const library = new Map(o.quality.library().map(s => [s.name, s]));
+  for (const task of o.board.tasks) {
+    if (!task.skill || task.updated < Date.now() - 30 * 86400_000) continue;
+    const skill = library.get(task.skill), check = task.method?.checks.at(-1);
+    for (const c of check?.results ?? []) if (!c.pass) {
+      const criterion = skill?.criteria.find(rule => rule.n === c.n);
+      if (criterion) failed.set(criterion.text, (failed.get(criterion.text) ?? 0) + 1);
+    }
+  }
+  for (const [text, count] of [...failed].sort((a, b) => b[1] - a[1]).slice(0, 8)) needs.push({ text, from: "failed_check", weight: Math.min(5, 2 + count) });
+  return needs;
+}
+
+function setSkillSources(sources: SkillSource[]) {
+  const raw = readRawConfig(R);
+  raw.skillSources = sources;
+  writeRawConfig(R, raw);
+  settings.skillSources = sources;
+}
+async function proposeScouted(o: OfficeRt, founder: Employee, input: ScoutImport) {
+  const candidate = o.scout.picked(input.source, input.path, input.sha);
+  if (!candidate || !founder.cfg.founder || founder.externalBlocked) return { ok: false as const, error: "candidate unavailable from the last trusted scout" };
+  const matched = o.scout.report()?.candidates.find(c => c.skill.hash === candidate.hash)?.matched ?? [];
+  return propose(o, founder, [{ kind: "skill_import", reason: input.reason, scouting: {
+    name: candidate.name, source: candidate, adapted: input.adapted, assign: input.assign, cases: input.exam,
+    flags: candidate.flags, scripts: candidate.scripts, matched,
+  } }]);
+}
+async function proposeScoutedUpdate(o: OfficeRt, founder: Employee, input: ScoutUpdate) {
+  if (!founder.cfg.founder || founder.externalBlocked) return { ok: false as const, error: "founder only" };
+  const current = o.quality.library().find(s => s.name === input.name), old = current && installedSource(current);
+  const update = o.scout.report()?.updates.find(u => u.name === input.name && u.to === input.sha);
+  if (!current || !old || old.sha !== update?.from) return { ok: false as const, error: "skill update is no longer available" };
+  try {
+    const archived = path.join(current.dir, "upstream", "SKILL.md");
+    if (!fs.lstatSync(archived).isFile()) throw Error("original SKILL.md is missing");
+    const prior = fs.readFileSync(archived, "utf8");
+    const original = await o.scout.read(update.skill);
+    const proposed = mergeUpstream(prior, officeSkillText(current), original.files.get("SKILL.md")!.toString("utf8"), cleanAdaptation(input.adapted));
+    if (o.quality.library().find(s => s.name === input.name)?.hash !== current.hash) throw Error("skill changed while reviewing the update");
+    return propose(o, founder, [{ kind: "skill_update", reason: input.reason, scouting: {
+      name: current.name, source: update.skill, assign: [], flags: original.flags, scripts: original.scripts, matched: [], baseHash: current.hash, ...proposed,
+    } }]);
+  } catch (err) { return { ok: false as const, error: (err as Error).message }; }
+}
+
 // Each hire in a team counts the ones before it. Store the group as a whole after validation.
 function propose(o: OfficeRt, by: Employee, items: unknown[], team = false): { ok: true; ids: number[]; group?: number } | { ok: false; error: string } {
+  if (by.externalBlocked) return { ok: false, error: t("server.method.externalBlocked") };
   if (!canStaffOffice(by.cfg)) return { ok: false, error: t("server.org.staffingOnly") };
   const delegated = !by.cfg.founder;
   if (!items.length) return { ok: false, error: "nothing to propose" };
@@ -293,7 +383,17 @@ function propose(o: OfficeRt, by: Employee, items: unknown[], team = false): { o
     const r = validateProposal({ ...(p as object), by: by.cfg.id, ...(group !== undefined ? { group } : {}) }, orgCtx(o, [...pending, ...made]));
     if (!r.ok) return { ok: false, error: items.length > 1 ? `#${i + 1}: ${r.error}` : r.error };
     if (delegated && !canSubmitHrProposal(o, by, r.value)) return { ok: false, error: t("server.org.hrRestricted") };
-    made.push({ ...r.value, ...(delegated ? { delegated: true as const } : {}), id: doc.next + i, status: "pending", created: Date.now() });
+    const candidate = r.value;
+    if (candidate.retrain) {
+      const target = o.employees.get(candidate.target ?? "");
+      if (!target || !o.quality.training(target).includes(candidate.retrain.skill)) return { ok: false, error: t("server.method.examUnavailable") };
+    }
+    if (candidate.skill) {
+      const current = o.quality.library().find(s => s.name === candidate.skill?.name);
+      candidate.skill.baseHash = current?.hash;
+      candidate.skill.before = current && officeSkillText(current);
+    }
+    made.push({ ...candidate, ...(delegated ? { delegated: true as const } : {}), id: doc.next + i, status: "pending", created: Date.now() });
   }
   saveOrg(o, { next: doc.next + made.length, nextGroup: group !== undefined ? group + 1 : doc.nextGroup, proposals: [...doc.proposals, ...made] });
   broadcast({ type: "board", office: o.def.id, board: boardPayload(o) }); // the UI and the bot see new proposals with the board
@@ -303,20 +403,49 @@ function propose(o: OfficeRt, by: Employee, items: unknown[], team = false): { o
 // Approving one proposal: checked again against the office as it is now (the cap, the employee, the capabilities), marked decided
 // before anything is applied (a second click finds it decided), then applied with the office's own hire / edit / fire.
 async function approveProposal(o: OfficeRt, id: number): Promise<{ ok: true; p: Proposal } | { ok: false; status: number; error: string }> {
-  const doc = loadOrg(o);
-  const p = doc.proposals.find((x) => x.id === id);
+  let doc = loadOrg(o);
+  let p = doc.proposals.find((x) => x.id === id);
   if (!p) return { ok: false, status: 404, error: t("server.notFound") };
+  let files: Map<string, Buffer> | undefined;
+  if (p.status === "pending" && p.scouting) {
+    const pinned = p.scouting;
+    try {
+      const checked = await o.scout.read(pinned.source);
+      files = checked.files;
+      if (JSON.stringify(checked.flags) !== JSON.stringify(pinned.flags) || JSON.stringify(checked.scripts) !== JSON.stringify(pinned.scripts)) {
+        throw Error("skill scan changed after proposal");
+      }
+    } catch (error) { return { ok: false, status: 409, error: (error as Error).message }; }
+    doc = loadOrg(o);
+    p = doc.proposals.find(x => x.id === id);
+    if (!p || JSON.stringify(p.scouting) !== JSON.stringify(pinned)) return { ok: false, status: 409, error: "skill proposal changed" };
+  }
   if (p.status !== "pending") return { ok: false, status: 409, error: t("server.org.alreadyDecided", { id: p.id }) };
   if (p.kind === "hire" && o.employees.size >= settings.maxEmployees) return { ok: false, status: 409, error: t("server.org.cap", { max: settings.maxEmployees }) };
   const target = p.target ? o.employees.get(p.target) : undefined;
-  if (p.kind !== "hire" && (!target || target.cfg.founder)) return { ok: false, status: 409, error: t("server.org.targetGone", { id: p.target ?? "" }) };
+  const qualityProposal = p.kind === "client" || p.kind === "client_prefs" || p.kind === "skill" || p.kind === "exam" || p.kind === "skill_source" || !!p.scouting;
+  if (p.kind !== "hire" && !qualityProposal && (!target || target.cfg.founder)) return { ok: false, status: 409, error: t("server.org.targetGone", { id: p.target ?? "" }) };
+  if ((qualityProposal || p.kind === "retrain") && founderOf(o)?.cfg.id !== p.by) return { ok: false, status: 409, error: t("server.org.founderOnly") };
+  if (p.skill && o.quality.library().find(s => s.name === p.skill?.name)?.hash !== p.skill.baseHash) return { ok: false, status: 409, error: t("server.method.skillChanged") };
+  if (p.kind === "skill_update" && o.quality.library().find(s => s.name === p?.scouting?.name)?.hash !== p.scouting?.baseHash) {
+    return { ok: false, status: 409, error: t("server.method.skillChanged") };
+  }
   const again = validateProposal(p, orgCtx(o, []));
   if (!again.ok) return { ok: false, status: 409, error: again.error };
   if (p.delegated && !canSubmitHrProposal(o, o.employees.get(p.by), again.value)) return { ok: false, status: 409, error: t("server.org.hrRestricted") };
+  let onboarded: Client | undefined;
+  if (again.value.client) {
+    try { onboarded = o.clients.onboard(again.value.client); }
+    catch (error) { return { ok: false, status: 409, error: (error as Error).message }; }
+  }
+  if (p.scouting && files) {
+    try { installScoutedSkill(o.def.cwd, p.scouting.name, p.scouting.adapted, p.scouting.source, files, p.kind === "skill_update"); }
+    catch (error) { return { ok: false, status: 409, error: (error as Error).message }; }
+  }
   p.status = "approved";
   p.decided = Date.now();
   saveOrg(o, doc);
-  try { p.result = await applyProposal(o, { ...p, ...again.value }, target); } // the checked copy: every field complete
+  try { p.result = await applyProposal(o, { ...p, ...again.value }, target, onboarded); } // the checked copy: every field complete
   catch (err) { p.result = `failed: ${(err as Error).message}`; console.error(`[org] proposal #${p.id}: ${(err as Error).message}`); }
   saveOrg(o, { ...loadOrg(o), proposals: loadOrg(o).proposals.map((x) => (x.id === p.id ? p : x)) });
   decided(o, p, target?.cfg.name);
@@ -343,15 +472,57 @@ function decided(o: OfficeRt, p: Proposal, targetName?: string) {
   logEvent(o, { kind: "org_decided", emp: p.target, empName: p.hire?.name ?? targetName, by: "user", data: { id: p.id, proposal: p.kind, status: p.status } });
   broadcast({ type: "board", office: o.def.id, board: boardPayload(o) });
 }
-async function applyProposal(o: OfficeRt, p: Proposal, target?: Employee): Promise<string> {
+async function applyProposal(o: OfficeRt, p: Proposal, target?: Employee, onboarded?: Client): Promise<string> {
+  if (p.client && onboarded) {
+    for (const entry of p.client.team) {
+      const member = o.employees.get(entry.employee);
+      if (member) await saveEmployee(o, member, { ...member.cfg, clients: [...new Set([...member.cfg.clients ?? [], onboarded.id])] });
+    }
+    for (const hire of p.client.hires ?? []) await applyProposal(o, { ...p, kind: "hire", hire: { ...hire, clients: [...new Set([...hire.clients ?? [], onboarded.id])] }, client: undefined });
+    return onboarded.id;
+  }
+  if (p.clientPrefs) {
+    o.clients.note(p.clientPrefs.id, "preferences", p.clientPrefs.text);
+    return p.clientPrefs.id;
+  }
+  if (p.kind === "skill_source" && p.skillSource) {
+    setSkillSources([...settings.skillSources, p.skillSource]);
+    return p.skillSource.repo;
+  }
+  if (p.scouting) {
+    const skill = p.scouting;
+    if (skill.cases?.length) o.quality.writeExam(skill.name, skill.cases);
+    o.quality.syncLibrary();
+    const holders = p.kind === "skill_update" ? [...o.employees.values()].filter(e => e.cfg.officeSkills?.includes(skill.name)) :
+      skill.assign.flatMap(id => o.employees.get(id) ?? []);
+    for (const member of holders) {
+      if (!member.cfg.officeSkills?.includes(skill.name)) {
+        await saveEmployee(o, member, { ...member.cfg, officeSkills: [...member.cfg.officeSkills ?? [], skill.name] });
+        o.quality.sync(member);
+      }
+      o.quality.enrollSkill(member, skill.name, p.id);
+    }
+    return skill.name;
+  }
+  if (p.kind === "skill" && p.skill) { o.quality.applySkill(p.skill, p.id); return p.skill.name; }
+  if (p.kind === "exam" && p.exam) { o.quality.writeExam(p.exam.skill, p.exam.cases); return p.exam.skill; }
   if (p.kind === "hire" && p.hire) {
     const h = p.hire; // HireSpec fields only: never manager or founder; tools only from the catalogue
     const e = hireEmployee(o, { name: h.name, role: h.role, prompt: h.prompt, department: h.department, model: pickModel(h.model), fallbackModel: pickModel(h.fallbackModel), permissionMode: h.permissionMode }, "user");
-    if (h.capabilities.length) await saveEmployee(o, e, applyCapabilities(e.cfg, h.capabilities));
+    const cfg = applyCapabilities({ ...e.cfg, officeSkills: h.skills, clients: h.clients }, h.capabilities);
+    cfg.trainee = h.skills?.some(skill => o.quality.cases(skill).length && o.quality.library().some(s => s.name === skill && s.criteria.length)) || undefined;
+    await saveEmployee(o, e, cfg);
+    o.quality.sync(e);
     setSchedulesOf(o, e.cfg.id, h.schedules, `org${p.id}`);
+    if (cfg.trainee) for (const skill of o.quality.training(e)) o.quality.startExam(e, skill);
     return e.cfg.id;
   }
   if (!target) throw new Error("the employee left");
+  if (p.kind === "retrain" && p.retrain) {
+    const tasks = o.quality.startExam(target, p.retrain.skill);
+    if (!tasks) throw Error(t("server.method.examUnavailable"));
+    return tasks.map(task => `#${task.id}`).join(", ");
+  }
   if (p.kind === "edit" && p.change) {
     await editEmployee(o, target, p.change, "user");
     if (p.change.schedules) setSchedulesOf(o, target.cfg.id, p.change.schedules, `org${p.id}`);
@@ -588,11 +759,14 @@ function imageOf(o: OfficeRt, e: Employee | undefined, file: string): string | u
   return roots.some((r) => { try { const rr = fs.realpathSync(r); return real === rr || real.startsWith(rr + path.sep); } catch { return false; } }) && fs.statSync(real).isFile() ? real : undefined;
 }
 function request(o: OfficeRt, self: Employee, r: RequestIn): { ok: true; id: number } | { ok: false; error: string } {
+  if (self.externalBlocked) return { ok: false, error: t("server.method.externalBlocked") };
   if (r.kind !== "manual") {
     const h = handlers.get(r.kind);
     if (!h || h.capability !== r.capability) return { ok: false, error: t("server.actions.unknownKind", { kind: r.kind }) };
     if (!self.cfg.capabilities?.includes(r.capability)) return { ok: false, error: t("server.actions.noCapability", { capability: r.capability }) }; // Review Focus 5
   }
+  if (self.clientTask && clientProblem(o, self.clientTask, self)) return { ok: false, error: "مهمة العميل مش متاحة." };
+  if (self.clientTask && isMetaAction(r)) return { ok: false, error: "ربط Meta هنا للمكتب. موافقة العميل لازم تحدد حسابه من إعداد مستقل." };
   const cfg = isMetaAction(r) ? metaForOffice(o) : null;
   if (isMetaAction(r) && !cfg) return { ok: false, error: META_ACCOUNT_CHANGED };
   if (r.preview.text.length > 20_000) return { ok: false, error: "Approval preview is too long. Shorten the request before submitting it." };
@@ -602,9 +776,17 @@ function request(o: OfficeRt, self: Employee, r: RequestIn): { ok: true; id: num
   // the images are copied when asked: what Ahmed sees on the card is what runs, whatever happens to the files after
   const found: Array<{ data: Buffer; ext: string }> = [];
   for (const f of r.preview.images.slice(0, 10)) {
-    const real = imageOf(o, self, f);
+    let real: string | undefined;
+    if (self.clientTask) {
+      try { real = checkClientPath(o.clients.base(self.clientTask), f); } catch {}
+    } else {
+      real = imageOf(o, self, f);
+      // Non-client tasks cannot attach images from the Drive mirror.
+      if (real && settings.clientsRoot && (real === settings.clientsRoot || real.startsWith(settings.clientsRoot + path.sep))) real = undefined;
+    }
     if (!real) return { ok: false, error: t("server.actions.badImage", { file: f }) };
-    const data = fs.statSync(real).size <= IMAGE_MAX ? fs.readFileSync(real) : Buffer.alloc(0);
+    const stat = fs.lstatSync(real);
+    const data = stat.isFile() && stat.size <= IMAGE_MAX ? fs.readFileSync(real) : Buffer.alloc(0);
     const ext = imageType(data);
     if (!ext) return { ok: false, error: t("server.actions.badImage", { file: f }) }; // only real images: never a config file or a key
     found.push({ data, ext });
@@ -612,7 +794,8 @@ function request(o: OfficeRt, self: Employee, r: RequestIn): { ok: true; id: num
   const dir = path.join(o.store.dir, "action-images");
   if (found.length) fs.mkdirSync(dir, { recursive: true });
   const images = found.map((x, n) => { const f = path.join(dir, `${doc.next}-${n}${x.ext}`); fs.writeFileSync(f, x.data); return f; });
-  const a: Action = { id: doc.next, by: self.cfg.id, capability: r.capability, kind: r.kind, summary, preview: { text: r.preview.text, images }, payload: r.payload,
+  const client = self.clientTask ? o.clients.get(self.clientTask) : undefined;
+  const a: Action = { id: doc.next, by: self.cfg.id, task: self.currentTask, ...(client ? { client: client.id, clientName: client.name } : {}), capability: r.capability, kind: r.kind, summary, preview: { text: r.preview.text, images }, payload: r.payload,
     approvalRef: crypto.randomBytes(12).toString("hex"),
     ...(cfg ? { account: metaAccount(cfg) } : {}),
     ...(r.at !== undefined ? { at: r.at } : {}), status: "pending", created: Date.now(), tries: 0, retry: r.kind !== "manual" && !!handlers.get(r.kind)?.retry };
@@ -686,17 +869,21 @@ function recoverActions(o: OfficeRt) {
     if (doc.actions[i].status === "running" && (actions[i].status === "failed" || actions[i].status === "done")) reportBack(o, actions[i]);
   }
 }
-function decideAction(o: OfficeRt, id: number, to: "approved" | "rejected" | "sent_back", note?: string): { ok: true; a: Action } | { ok: false; status: number; error: string } {
+function decideAction(o: OfficeRt, id: number, to: "approved" | "rejected" | "sent_back", note?: string, ref?: string): { ok: true; a: Action } | { ok: false; status: number; error: string } {
   const doc = loadActions(o);
   const cur = doc.actions.find((x) => x.id === id);
   if (!cur) return { ok: false, status: 404, error: t("server.notFound") };
+  if (ref !== undefined && cur.approvalRef !== ref) return { ok: false, status: 409, error: t("server.org.alreadyDecided", { id }) };
   const r = decide(cur, to, Date.now(), note);
   if ("error" in r) return { ok: false, status: 409, error: t("server.org.alreadyDecided", { id }) };
   doc.actions = doc.actions.map((x) => (x.id === id ? r : x));
   saveActions(o, doc);
   logEvent(o, { kind: "action_decided", emp: r.by, by: "user", data: { id, action: r.kind, status: to } });
   if (to === "approved") runDue(o);
-  else reportBack(o, r);
+  else {
+    o.quality.lesson(o.employees.get(r.by), note, o.board.tasks.find(k => k.id === r.task));
+    reportBack(o, r);
+  }
   return { ok: true, a: r };
 }
 
@@ -746,7 +933,9 @@ const totalCost = (o: OfficeRt) => [...o.employees.values()].reduce((a, e) => a 
 const spent = (o: OfficeRt, c: Cycle) => Math.max(0, totalCost(o) - c.costAtStart);
 const managerOf = (o: OfficeRt) => [...o.employees.values()].find((e) => e.cfg.manager);
 const quiet = (o: OfficeRt) => o.board.tasks.every((k) => k.status === "done");
-const boardPayload = (o: OfficeRt) => { const c = cycleOf(o); return { ...o.board.state(), mode: modeOf(o), budget: budgetOf(o), roundsPerDay: roundsPerDay(o), cycle: { phase: c.phase, no: c.no, spent: c.phase === "idle" ? 0 : spent(o, c), tasks: c.tasks } }; };
+const boardPayload = (o: OfficeRt) => {
+  const c = cycleOf(o), names = o.board.tasks.some(k => k.client) ? new Map(o.clients.list().map(c => [c.id, c.name])) : new Map<string, string>();
+  return { ...o.board.state(), tasks: o.board.tasks.map(k => k.client ? { ...k, clientName: names.get(k.client) ?? k.client } : k), mode: modeOf(o), budget: budgetOf(o), roundsPerDay: roundsPerDay(o), cycle: { phase: c.phase, no: c.no, spent: c.phase === "idle" ? 0 : spent(o, c), tasks: c.tasks } }; };
 function saveCycle(o: OfficeRt, c: Cycle) {
   const prev = cycleOf(o);
   o.store.setMeta("_office", "cycle", c);
@@ -798,6 +987,12 @@ function launch(o: OfficeRt, k: Task, from?: Employee): "started" | "queued" | "
   const by = from?.cfg.id ?? "user";
   logEvent(o, { kind: "task_started", emp: k.owner, task: k.id, by, data: { by } });
   const owner = o.employees.get(k.owner);
+  if (owner && k.client) {
+    const error = clientProblem(o, k.client, owner);
+    if (error) { o.board.updateTask(k.id, { status: "blocked", note: error }, "system"); return "waiting"; }
+  }
+  if (owner && !k.exam && o.quality.trainingStatus(owner, k.skill)) return "waiting";
+  if ((owner?.cfg.trainee && !k.exam) || (k.stage === "brief" && k.method?.brief?.questions.length)) return "waiting";
   if (!owner || o.board.waitingOn(k).length) { o.board.markTask(k.id, { autoStart: by }); return "waiting"; }
   const r = owner.startTask(k.id, from);
   if (r === "queued") o.board.markTask(k.id, { autoStart: by });
@@ -808,6 +1003,10 @@ function launch(o: OfficeRt, k: Task, from?: Employee): "started" | "queued" | "
 function onTaskStatus(o: OfficeRt, k: Task, by: string) {
   const owner = o.employees.get(k.owner);
   owner?.poke();
+  if (k.exam) {
+    if (k.status === "done" || k.status === "blocked") setImmediate(safe("exam result", () => tickExams(o)));
+    return;
+  }
   advanceCycle(o, { task: k });
   if (k.status === "done") for (const w of o.board.tasks) {
     // a start the boss approved goes ahead; one the office approved waits past the cap
@@ -883,6 +1082,7 @@ function reviveTask(o: OfficeRt, k: Task, why: "restart" | "stuck") {
     return log(`waits for #${o.board.waitingOn(k).join(", #")}, then continues (${launch(o, k)})`);
   }
   o.board.updateTask(k.id, { note }, "system");
+  if (o.quality.trainingStatus(owner, k.skill)) return;
   log(`continues in its own session (${owner.startTask(k.id)})`);
 }
 
@@ -942,12 +1142,61 @@ const schedulesFile = (o: OfficeRt) => path.join(o.store.dir, "schedules.json");
 const loadSchedules = (o: OfficeRt): Schedule[] => readJsonSafe<Schedule[]>(schedulesFile(o), () => [], { validate: Array.isArray, label: "schedules" });
 const saveSchedules = (o: OfficeRt, list: Schedule[]) => writeJsonAtomicSync(schedulesFile(o), list);
 
+const scoutScheduleId = "founder-skill-scout";
+function queueScout(o: OfficeRt, founder: Employee, report?: ReturnType<SkillScout["report"]>) {
+  const existing = o.board.tasks.find(k => k.createdBy === scoutScheduleId && k.owner === founder.cfg.id && k.status !== "done");
+  if (existing) return existing;
+  const needs = scoutNeeds(o).slice(0, 18).map(n => `- [${n.from}] ${n.text}`).join("\n");
+  const targets = report?.updates.map(u => `- ${u.name} · ${u.from.slice(0, 7)} → ${u.to.slice(0, 7)}`).join("\n");
+  const k = o.board.addTask(founder.cfg.id, t("server.scout.title"), t("server.scout.detail", { needs }) +
+    (targets ? "\n\n" + t("server.scout.updates", { targets }) : ""), scoutScheduleId);
+  if (!capReached(o)) launch(o, k);
+  return k;
+}
+
+async function scheduledScout(o: OfficeRt, founder: Employee, now: Date) {
+  const needs = scoutNeeds(o);
+  if (!needs.length || o.board.tasks.some(k => k.createdBy === scoutScheduleId && k.status !== "done")) return;
+  const before = o.scout.report();
+  const report = await o.scout.scan(needs, now.getTime());
+  const seen = new Set([...before?.candidates.map(c => c.skill.hash) ?? [], ...before?.updates.map(u => u.skill.hash) ?? []]);
+  if ([...report.candidates.map(c => c.skill.hash), ...report.updates.map(u => u.skill.hash)].some(hash => !seen.has(hash))) queueScout(o, founder, report);
+}
+
 function tick(o: OfficeRt, now = new Date()) {
+  o.quality.syncLibrary();
+  tickExams(o);
+  if (settings.clientsRoot && (o.nextClientScan ?? 0) <= now.getTime()) {
+    o.nextClientScan = now.getTime() + 600_000;
+    discoverClients(o);
+  }
   // (a) recurring tasks whose time came; a run missed while the Mac slept happens once
   const list = loadSchedules(o);
+  const founder = founderOf(o);
+  if (founder && !o.store.getMeta<boolean>("_office", "qualitySchedule")) {
+    if (!list.some(s => s.id === "founder-quality-weekly")) {
+      list.push({ id: "founder-quality-weekly", owner: founder.cfg.id, title: t("server.method.weeklyTitle"), detail: t("server.method.weeklyDetail"), when: "weekly sun 10:00", enabled: true, review: false, lastRun: now.getTime() });
+      saveSchedules(o, list);
+    }
+    o.store.setMeta("_office", "qualitySchedule", true);
+  }
+  const priorScout = list.find(s => s.id === scoutScheduleId);
+  if (founder && settings.scoutDaily && !priorScout) {
+    list.push({ id: scoutScheduleId, owner: founder.cfg.id, title: t("server.scout.title"), detail: t("server.scout.schedule"),
+      when: settings.scoutDaily, enabled: true, review: false, lastRun: now.getTime() });
+    saveSchedules(o, list);
+  }
   const due = dueSchedules(list, now);
   for (const s of due) {
-    if (!o.employees.has(s.owner)) continue;
+    const employee = o.employees.get(s.owner);
+    if (!employee || employee.cfg.trainee) continue;
+    if (s.id === scoutScheduleId) {
+      if (settings.scoutDaily && founder === employee) {
+        void scheduledScout(o, founder, now).catch(err => logError("skill scout", err));
+      }
+      s.lastRun = now.getTime();
+      continue;
+    }
     const k = o.board.addTask(s.owner, s.title, s.detail, "schedule", s.review);
     s.lastRun = now.getTime();
     launch(o, k);
@@ -986,6 +1235,10 @@ function keepAwake(now: Date) {
 }
 const TICK_MS = Number(process.env.PIXEL_OFFICE_TICK_MS) > 0 ? Number(process.env.PIXEL_OFFICE_TICK_MS) : 60e3;
 
+function tickExams(o: OfficeRt) {
+  for (const result of o.quality.examTick()) logEvent(o, { kind: "exam_result", emp: result.employee, by: "system", data: { ...result } });
+}
+
 function openOffice(def: OfficeDef): OfficeRt {
   if (!def.name) def.name = t("ui.offices.default");
   const store = storeFor(def);
@@ -1007,11 +1260,15 @@ function openOffice(def: OfficeDef): OfficeRt {
     employees.set(cfg.id, new Employee(cfg, store, () => settings.manualModel));
   }
   const board = new Board(store.dir);
-  const o: OfficeRt = { def, store, employees, board, ledger: new Ledger(store.dir), events: new EventLog(store.dir), runs: new RunLog(store.dir), openRuns: new Map(), progress: new Progress(store.dir, board.tasks), layout: new OfficeLayout(store.dir) };
+  const clients = new ClientOffice(store.dir, () => settings.offices[0]?.id === def.id ? settings.clientsRoot : null);
+  const quality: QualityOffice = new QualityOffice(() => def.cwd, store.dir, board, employees, k => { launch(o, k); }, clients);
+  const scout: SkillScout = new SkillScout(store.dir, () => settings.skillSources, () => quality.library(), () => loadOrg(o).proposals);
+  const o: OfficeRt = { def, store, employees, board, quality, scout, clients, ledger: new Ledger(store.dir), events: new EventLog(store.dir), runs: new RunLog(store.dir), openRuns: new Map(), progress: new Progress(store.dir, board.tasks), layout: new OfficeLayout(store.dir) };
   offices.set(def.id, o);
   o.layout.ensure([...employees.keys()]); // a saved layout gets a desk for everybody (and remembers who sits where)
   board.on("change", safe("board change", () => broadcast({ type: "board", office: def.id, board: boardPayload(o) })));
   board.on("status", safe("task status", (k: Task, _prev: TaskStatus, by: string) => onTaskStatus(o, k, by)));
+  board.on("status", safe("quality decision", (k: Task, prev: TaskStatus, by: string, note?: string) => o.quality.review(k, prev, by, note)));
   // the activity feed and the run log hear of every change to the board, whoever made it
   board.on("status", safe("task status log", (k: Task, prev: TaskStatus, by: string) => {
     const last = k.notes[k.notes.length - 1];
@@ -1028,9 +1285,10 @@ function openOffice(def: OfficeDef): OfficeRt {
   board.on("ideaEdited", safe("idea edit log", (x: { id: number; title: string }, ed: { by: string; summary: string; fields: string[] }) => logEvent(o, { kind: "idea_edited", emp: ed.by, idea: x.id, by: ed.by, data: { title: x.title, summary: ed.summary } })));
   board.on("promoted", safe("idea promoted log", (x: { id: number; title: string }, k: Task, by: string) => logEvent(o, { kind: "idea_promoted", emp: k.owner, idea: x.id, task: k.id, by, data: { title: x.title } })));
   // finished work earns XP; a failure here never touches the work itself
-  board.on("status", safe("progress", (k: Task, prev: TaskStatus) => { if (k.status === "done" && prev !== "done") o.progress.award(k); }));
+  board.on("status", safe("progress", (k: Task, prev: TaskStatus) => { if (!k.exam && k.status === "done" && prev !== "done") o.progress.award(k); }));
   o.progress.on("change", safe("progress change", () => broadcast({ type: "progress", office: def.id, progress: o.progress.state() })));
   for (const e of employees.values()) e.setColleagues(colleaguesOf(o));
+  o.quality.syncLibrary();
   safe(`action recovery of ${def.id}`, () => recoverActions(o))();
   return o;
 }
@@ -1067,6 +1325,18 @@ app.use((req, res, next) => {
   const chat = req.method === "POST" && /^\/api\/(?:offices\/[^/]+\/)?employees\/[^/]+\/chat\/?$/i.test(req.path);
   (chat ? parseChatJson : parseJson)(req, res, next);
 });
+const adminDir = path.join(PKG_ROOT, "dist", "admin");
+app.post("/api/admin/session", openDashboardSession);
+app.use("/admin", (req, res, next) => {
+  if (!dashboardLocal(req)) return res.status(403).send("Open the dashboard directly on this Mac.");
+  next();
+}, express.static(adminDir, { index: false }));
+app.get(/^\/admin(?:\/.*)?$/, (req, res, next) => {
+  if (req.path.startsWith("/admin/assets/")) return next();
+  res.sendFile(path.join(adminDir, "index.html"), err => {
+    if (err && !res.headersSent) res.status(404).send("Build the dashboard with npm run build.");
+  });
+});
 app.use(express.static(path.join(PKG_ROOT, "web")));
 
 // What an employee can use now, as capability ids: Chrome and the integrations set on it (by the founder or by hand).
@@ -1075,8 +1345,8 @@ const toolsOf = (cfg: EmployeeConfig) => [...(cfg.chrome ? ["chrome"] : []), ...
   ...(cfg.capabilities ?? []).filter((c) => c !== "chrome" && !c.startsWith("integration:"))];
 function publicInfo(e: Employee) {
   const { id, name, role, color, look, officeId } = e.cfg;
-  return { id, office: officeId, name, role, color, look, engine: e.engine, status: e.status, cost: e.cost, context: e.context, task: e.currentTask ?? null, model: e.model ?? e.cfg.model ?? null, sickUntil: e.sickUntil || undefined, manager: !!e.cfg.manager, founder: !!e.cfg.founder, department: e.cfg.department ?? null, capabilities: toolsOf(e.cfg), queued: e.queue.length, compacting: e.isCompacting,
-    pendingAsks: e.pendingAsks, unread: unreadOf(e) };
+  return { id, office: officeId, name, role, color, look, engine: e.engine, status: e.status, cost: e.cost, context: e.context, task: e.currentTask ?? null, model: e.model ?? e.cfg.model ?? null, sickUntil: e.sickUntil || undefined, manager: !!e.cfg.manager, founder: !!e.cfg.founder, department: e.cfg.department ?? null, capabilities: toolsOf(e.cfg), clients: e.cfg.clients ?? [], primaryModel: e.primaryModel ?? e.cfg.model ?? null, fallbackModel: e.cfg.fallbackModel ?? null, queued: e.queue.length, compacting: e.isCompacting,
+    pendingAsks: e.pendingAsks, unread: unreadOf(e), skills: e.cfg.officeSkills ?? [], trainee: !!e.cfg.trainee };
 }
 // Answers of an employee the boss has not seen yet; kept in the office state so a reload does not forget them.
 const unreadOf = (e: Employee) => offices.get(e.cfg.officeId)?.store.getMeta<number>(e.cfg.id, "unread") ?? 0;
@@ -1095,7 +1365,8 @@ const clean = (v: unknown, max = 200) => (typeof v === "string" ? v.trim().slice
 const pickModel = (v: unknown): string | undefined => pick(v, MODELS) ?? (typeof v === "string" && isActiveModel(v) ? v : undefined);
 const pick = <T extends string>(v: unknown, list: readonly T[]): T | undefined => (list as readonly string[]).includes(v as string) ? (v as T) : undefined;
 
-const officeInfo = (o: OfficeRt) => ({ id: o.def.id, name: o.def.name, cwd: o.def.cwd, employeesDir: o.def.employeesDir, theme: o.def.theme });
+const renderStyle = (o: OfficeRt) => o.store.getMeta<string>("_office", "renderStyle") === "pixel" ? "pixel" : "smooth";
+const officeInfo = (o: OfficeRt) => ({ renderStyle: renderStyle(o), id: o.def.id, name: o.def.name, cwd: o.def.cwd, employeesDir: o.def.employeesDir, theme: o.def.theme });
 const roster = (o: OfficeRt) => [...o.employees.values()].map(publicInfo);
 const syncAgents = (o: OfficeRt) => syncClaudeAgents(o.def, [...o.employees.values()].map((e) => e.cfg));
 
@@ -1127,6 +1398,7 @@ app.all("/gw/:token/:id", async (req, res) => {
   const o = e && offices.get(e.cfg.officeId);
   const id = String(req.params.id);
   if (!e || !o || o.employees.get(e.cfg.id) !== e || !e.cfg.integrations?.includes(id)) { res.status(404).end(); return; }
+  if (e.externalBlocked) { res.status(403).json({ error: t("server.method.externalBlocked") }); return; }
   await gateway(req, res, id);
 });
 
@@ -1368,7 +1640,37 @@ app.delete("/api/offices/:id", async (req, res) => {
 
 // Office-scoped routes; also mounted at /api for the default office.
 const r = express.Router({ mergeParams: true });
-type OReq = Request<{ office?: string; id?: string; skill?: string }>;
+type OReq = Request<{ office?: string; id?: string; skill?: string; file?: string }>;
+function clientProblem(o: OfficeRt, id: string | undefined, employee: Employee) {
+  if (!id) return;
+  if (!employee.cfg.clients?.includes(id)) {
+    const eligible = [...o.employees.values()].filter(e => e.cfg.clients?.includes(id)).map(e => e.cfg.name);
+    return "الموظف مش ضمن فريق العميل." + (eligible.length ? " الفريق: " + eligible.join("، ") : "");
+  }
+  try { o.clients.base(id); } catch (error) { return (error as Error).message; }
+}
+function discoverClients(o: OfficeRt) {
+  const before = new Map(o.clients.list().map(c => [c.id, c.status]));
+  let changed: ReturnType<ClientOffice["refresh"]>;
+  try { changed = o.clients.refresh(); }
+  catch { return; } // an unavailable mirror is retried without marking every folder as removed
+  const founder = founderOf(o);
+  if (founder) for (const folder of changed.added) {
+    const title = `عميل جديد: ${folder} — اعمل ملفه`;
+    if (o.board.tasks.some(k => k.title === title && k.status !== "done")) continue;
+    const task = o.board.addTask(founder.cfg.id, title, `افحص ${folder} بأدوات العميل واقترح ملفه وخريطة التسليم والفريق للموافقة.`, "client-discovery", false);
+    if (!capReached(o)) launch(o, task);
+  }
+  for (const { client, folder } of changed.moved) logEvent(o, { kind: "client_moved", by: "system", data: { client: client.id, name: client.name, folder } });
+  for (const client of changed.missing) if (before.get(client.id) !== "missing") {
+    for (const task of o.board.tasks.filter(k => k.client === client.id && k.status !== "done")) {
+      o.board.updateTask(task.id, { status: "blocked", note: "مجلد العميل مش متاح. المهام متوقفة." }, "system");
+      const employee = o.employees.get(task.owner);
+      if (employee?.currentTask === task.id) void employee.interrupt();
+    }
+    logEvent(o, { kind: "client_missing", by: "system", data: { client: client.id, name: client.name } });
+  }
+}
 const officeOf = (req: OReq) => offices.get(req.params.office ?? defaultOfficeId());
 const empOf = (req: OReq) => officeOf(req)?.employees.get(req.params.id ?? "");
 
@@ -1426,6 +1728,204 @@ r.get("/board", (req: OReq, res) => {
   if (!o) return res.status(404).json({ error: t("server.notFound") });
   res.json(boardPayload(o));
 });
+function clientsOverview(o: OfficeRt) {
+  return o.clients.list().map(c => ({ ...c,
+    team: [...o.employees.values()].filter(e => e.cfg.clients?.includes(c.id)).map(e => ({ id: e.cfg.id, name: e.cfg.name, role: e.cfg.role })),
+    open: o.board.tasks.filter(k => k.client === c.id && k.status !== "done").length,
+    waiting: o.board.tasks.filter(k => k.client === c.id && (k.status === "review" || k.stage === "brief")).length
+      + loadActions(o).actions.filter(a => a.status === "pending" && o.board.tasks.some(k => k.id === a.task && k.client === c.id)).length,
+    lastDelivery: o.clients.deliveries(c.id).at(-1) }));
+}
+function updateClientsRoot(req: OReq, res: express.Response) {
+  const o = officeOf(req)!;
+  if (o.def.id !== settings.offices[0]?.id) return res.status(403).json({ error: "Clients root belongs to the primary office." });
+  const input = typeof req.body?.path === "string" ? expandHome(req.body.path.trim()) : "";
+  let root: string;
+  try { root = clientRootPath(input, path.join(os.homedir(), "Library", "CloudStorage"), req.body?.force === true); }
+  catch (e) { return res.status(400).json({ error: (e as Error).message }); }
+  if (settings.clientsRoot === root) return res.json({ path: root });
+  if ([...offices.values()].some(office => [...office.employees.values()].some(e => e.busy || e.inMeeting || e.currentTask !== undefined))) {
+    return res.status(409).json({ error: "وقّف مهام الموظفين قبل تغيير مجلد العملاء." });
+  }
+  const raw = readRawConfig(R);
+  raw.clientsRoot = root;
+  writeRawConfig(R, raw);
+  settings.clientsRoot = root;
+  o.nextClientScan = Date.now() + 600_000;
+  discoverClients(o);
+  broadcast({ type: "clients", office: o.def.id });
+  return res.json({ path: root });
+}
+app.put("/settings/clients-root", requireApprovalKey, updateClientsRoot);
+r.put("/settings/clients-root", requireApprovalKey, updateClientsRoot);
+r.get("/clients", requireApprovalKey, (req: OReq, res) => {
+  const o = officeOf(req)!;
+  res.json({ configured: !!settings.clientsRoot && o.def.id === settings.offices[0]?.id, clients: clientsOverview(o),
+    missing: o.clients.list().filter(c => c.status === "missing").map(c => ({ id: c.id, name: c.name })) });
+});
+r.get("/clients/:id", requireApprovalKey, (req: OReq, res) => {
+  const o = officeOf(req)!, client = clientsOverview(o).find(c => c.id === req.params.id);
+  if (!client) return res.status(404).json({ error: t("server.notFound") });
+  res.json({ ...client, summary: o.clients.text(client.id, "client.md"), preferences: o.clients.text(client.id, "preferences.md"),
+    lessons: o.clients.text(client.id, "lessons.md"), map: o.clients.map(client.id), deliveries: o.clients.deliveries(client.id),
+    tasks: o.board.tasks.filter(k => k.client === client.id && k.status !== "done") });
+});
+r.put("/clients/:id", requireApprovalKey, (req: OReq, res) => {
+  const o = officeOf(req)!, all = o.clients.list(), client = all.find(c => c.id === req.params.id);
+  if (!client) return res.status(404).json({ error: t("server.notFound") });
+  try {
+    if (req.body?.preference) o.clients.note(client.id, "preferences", clean(req.body.preference, 4000));
+    else if (req.body?.status === "active" || req.body?.status === "paused") {
+      if (req.body.status === "active") o.clients.base(client.id, false);
+      client.status = req.body.status;
+      o.clients.save(all);
+      if (client.status === "paused") for (const k of o.board.tasks.filter(k => k.client === client.id && k.status !== "done")) {
+        o.board.updateTask(k.id, { status: "blocked", note: "الشغل على العميل متوقف." }, "system");
+        const employee = o.employees.get(k.owner);
+        if (employee?.currentTask === k.id) void employee.interrupt();
+      }
+    } else return res.status(400).json({ error: "Client status or preference required" });
+    broadcast({ type: "clients", office: o.def.id });
+    res.json(client);
+  } catch (error) { res.status(409).json({ error: (error as Error).message }); }
+});
+r.get("/skill-development", requireApprovalKey, (req: OReq, res) => {
+  const o = officeOf(req)!;
+  res.json({ sources: settings.skillSources, daily: settings.scoutDaily, needs: scoutNeeds(o), scout: o.scout.report() ?? null,
+    skills: o.quality.catalogue().length,
+    pending: loadOrg(o).proposals.filter(p => p.status === "pending" && (p.scouting || p.skillSource)),
+    training: (o.quality.publicState().scoped ?? []).map(s => ({ ...s, name: o.employees.get(s.employee)?.cfg.name ?? s.employee })),
+  });
+});
+r.post("/skill-development/want", requireApprovalKey, (req: OReq, res) => {
+  const o = officeOf(req)!, founder = founderOf(o), need = clean(req.body?.text, 500);
+  if (!need) return res.status(400).json({ error: t("server.scout.need") });
+  if (!founder) return res.status(409).json({ error: t("server.scout.noFounder") });
+  const added = o.scout.want(need);
+  const task = queueScout(o, founder);
+  broadcast({ type: "skill_scout", office: o.def.id });
+  res.json({ added, task: task.id });
+});
+r.put("/skill-development/sources", requireApprovalKey, (req: OReq, res) => {
+  const o = officeOf(req)!, source = normalizeSource(req.body);
+  if (!source) return res.status(400).json({ error: "Use a GitHub owner/repo and a relative skills folder" });
+  const key = sourceKey(source);
+  const kept = settings.skillSources.filter(s => sourceKey(s) !== key);
+  if (req.body?.remove !== true && kept.length >= 50) return res.status(400).json({ error: "Too many skill sources" });
+  setSkillSources(req.body?.remove === true ? kept : [...kept, source]);
+  broadcast({ type: "skill_scout", office: o.def.id });
+  res.json(settings.skillSources);
+});
+r.get("/org/proposals/:id/skill-document", requireApprovalKey, (req: OReq, res) => {
+  const o = officeOf(req)!, p = loadOrg(o).proposals.find(p => p.id === Number(req.params.id));
+  if (!p?.scouting) return res.status(404).json({ error: t("server.notFound") });
+  res.attachment(p.scouting.name + "-SKILL.md").type("text/plain").send(p.scouting.adapted);
+});
+r.get("/render-style", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  res.json({ style: renderStyle(o) });
+});
+r.put("/render-style", (req: OReq, res) => {
+  const o = officeOf(req), style = req.body?.style;
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  if (style !== "smooth" && style !== "pixel") return res.status(400).json({ error: "Unknown office style" });
+  o.store.setMeta("_office", "renderStyle", style);
+  broadcast({ type: "render_style", office: o.def.id, style });
+  res.json({ style });
+});
+r.get("/employees/:id/quality", requireApprovalKey, (req: OReq, res) => {
+  const o = officeOf(req)!, e = empOf(req);
+  if (!e) return res.status(404).json({ error: t("server.notFound") });
+  res.json({ lessons: e.cfg.dir ? readLessons(e.cfg.dir).slice(-40).reverse() : [], exams: o.quality.publicState().results.filter(x => x.employee === e.cfg.id).slice(-20).reverse() });
+});
+r.post("/office-skills/lint", (req: OReq, res) => {
+  if (!officeOf(req)) return res.status(404).json({ error: t("server.notFound") });
+  const content = req.body?.content;
+  if (typeof content !== "string" || content.length > 60_000) return res.status(400).json({ error: "Skill text is required (up to 60000 characters)." });
+  res.json({ lint: lintSkill(content) });
+});
+r.post("/office-skills/proposals", requireApprovalKey, (req: OReq, res) => {
+  const o = officeOf(req)!, founder = founderOf(o);
+  if (!founder) return res.status(409).json({ error: "المكتب محتاج مؤسس علشان يراجع المهارة." });
+  const result = propose(o, founder, [{ kind: "skill", reason: clean(req.body?.reason, 2000), skill: { name: req.body?.name, content: req.body?.content } }]);
+  res.status(result.ok ? 201 : 400).json(result);
+});
+r.get("/office-skills/:skill", (req: OReq, res) => {
+  const o = officeOf(req), name = req.params.skill ?? "";
+  const content = o?.quality.readSkill(name);
+  if (!o || content === undefined) return res.status(404).json({ error: t("server.notFound") });
+  res.json({ content, lessons: o.quality.listLessons(name, true), cases: o.quality.cases(name),
+    examples: examplePaths(o.def.cwd, name).map(file => path.basename(file)) });
+});
+r.get("/office-skills/:skill/examples/:file", (req: OReq, res) => {
+  const o = officeOf(req), skill = req.params.skill ?? "";
+  const relative = o && examplePaths(o.def.cwd, skill).find(f => path.basename(f) === req.params.file);
+  if (!o || !relative) return res.status(404).json({ error: t("server.notFound") });
+  const cwd = fs.realpathSync(o.def.cwd);
+  const real = fs.realpathSync(path.join(cwd, relative));
+  if (!real.startsWith(cwd + path.sep) || fs.statSync(real).size > 200_000) return res.status(404).json({ error: t("server.notFound") });
+  res.type("text/plain; charset=utf-8").set("X-Content-Type-Options", "nosniff").sendFile(real);
+});
+r.get("/meta/check", requireApprovalKey, async (req: OReq, res) => {
+  const cfg = metaForOffice(officeOf(req)!);
+  if (!cfg) return res.json({ configured: false, lines: [] });
+  const lines = await checkMeta(cfg, (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(5000) }));
+  res.json({ configured: true, lines });
+});
+r.get("/office-skills", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const lessons = o.quality.listLessons();
+  res.json(o.quality.catalogue().map(s => ({ ...s, lessons: lessons.filter(l => l.skill === s.name).length })));
+});
+r.get("/quality", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  res.json(o.quality.stats(Math.min(90, Math.max(1, Math.round(Number(req.query.days)) || 30))));
+});
+r.get("/exams", requireApprovalKey, (req: OReq, res) => {
+  const o = officeOf(req)!;
+  res.json(o.quality.publicState());
+});
+r.post("/exams/run", requireApprovalKey, (req: OReq, res) => {
+  const o = officeOf(req)!, employee = o.employees.get(String(req.body?.employee ?? ""));
+  if (!employee) return res.status(404).json({ error: t("server.notFound") });
+  const tasks = o.quality.startExam(employee, String(req.body?.skill ?? ""));
+  if (!tasks) return res.status(409).json({ error: t("server.method.examUnavailable") });
+  res.json({ tasks });
+});
+r.post("/exams/decision", requireApprovalKey, async (req: OReq, res) => {
+  const o = officeOf(req)!;
+  const resultId = Number(req.body?.result);
+  const result = resultId > 0 ? o.quality.publicState().results.find(r => r.id === resultId) : undefined;
+  const employee = o.employees.get(result?.employee ?? String(req.body?.employee ?? ""));
+  if (!employee) return res.status(404).json({ error: t("server.notFound") });
+  const approve = req.body?.approve;
+  if (resultId > 0) {
+    if (typeof approve !== "boolean" || !result || !o.quality.decideSkillExam(employee, result.id, approve, clean(req.body?.note, 2000))) {
+      return res.status(409).json({ error: t("server.method.examUnavailable") });
+    }
+    broadcast({ type: "skill_scout", office: o.def.id });
+    return res.json({ ok: true });
+  }
+  if (typeof approve !== "boolean" || !o.quality.examDecision(employee, approve, clean(req.body?.note, 2000))) return res.status(409).json({ error: t("server.method.examUnavailable") });
+  if (approve) await saveEmployee(o, employee, { ...employee.cfg, trainee: undefined });
+  res.json({ ok: true });
+});
+r.post("/board/tasks/:id/brief-answer", requireApprovalKey, (req: OReq, res) => {
+  const o = officeOf(req)!, answer = clean(req.body?.answer, 4000);
+  const task = answer && o.quality.answer(Number(req.params.id), answer, req.body?.askedAt);
+  if (!task) return res.status(409).json({ error: t("server.method.needBrief") });
+  res.json(task);
+});
+r.get("/board/tasks/:id/output", requireApprovalKey, (req: OReq, res) => {
+  const o = officeOf(req)!, task = o.board.tasks.find(k => k.id === Number(req.params.id));
+  const file = task && ["review", "done"].includes(task.status) && o.quality.artifact(task);
+  const last = task?.method?.checks.at(-1);
+  if (!file || (last?.outputHash && last.outputHash !== file.hash)) return res.status(404).json({ error: t("server.notFound") });
+  res.attachment(path.basename(file.rel)).send(file.bytes);
+});
 // How the office works (manual / cycle / auto), the budget of one round, and a discovery round on demand.
 r.put("/board/mode", (req: OReq, res) => {
   const o = officeOf(req), b = req.body ?? {};
@@ -1454,8 +1954,13 @@ r.post("/board/tasks", (req: OReq, res) => {
   const owner = o?.employees.get(String(b.owner ?? ""));
   const title = clean(b.title, 160);
   if (!o || !owner || !title) return res.status(400).json({ error: t("server.board.taskFields") });
+  const client = typeof b.client === "string" ? b.client.trim() : "";
+  const clientError = clientProblem(o, client, owner);
+  if (clientError) return res.status(409).json({ error: clientError });
+  const skill = typeof b.skill === "string" ? b.skill.trim() : "";
+  if (skill && !o.quality.validSkill(owner, skill)) return res.status(400).json({ error: t("server.method.badSkill") });
   // only listed: the owner starts when the boss (or the project manager) says so
-  res.json(o.board.addTask(owner.cfg.id, title, clean(b.detail, 8000), "user", !!b.review, Array.isArray(b.after) ? b.after.map(Number).filter(Number.isFinite) : []));
+  res.json(o.board.addTask(owner.cfg.id, title, clean(b.detail, 8000), "user", !!b.review, Array.isArray(b.after) ? b.after.map(Number).filter(Number.isFinite) : [], undefined, { skill }, client));
   if (modeOf(o) === "auto") nudgeManager(o); // in an office that runs on its own, a task the boss lists is a task to get going
 });
 // "Start": the task goes to its owner as an ordinary message from the boss, so it shows in the chat and can be answered.
@@ -1464,6 +1969,7 @@ r.post("/board/tasks/:id/start", (req: OReq, res) => {
   const k = o?.board.tasks.find((x) => x.id === Number(req.params.id));
   const owner = k && o?.employees.get(k.owner);
   if (!o || !k || !owner) return res.status(404).json({ error: t("server.notFound") });
+  if (owner.cfg.trainee && !k.exam) return res.status(409).json({ error: t("server.method.trainee") });
   if (owner.inMeeting) return res.status(409).json({ error: t("server.board.inMeeting", { id: k.id, name: owner.cfg.name }) });
   res.json({ ...k, launch: launch(o, k) });
 });
@@ -1475,16 +1981,23 @@ r.post("/board/tasks/:id/stop", requireApprovalKey, async (req: OReq, res) => {
   await owner.interrupt();
   res.json({ status: task.status });
 });
+const scheduleRevision = (schedules: Schedule[]) => crypto.createHash("sha256").update(JSON.stringify(schedules)).digest("hex");
+
 // Recurring tasks (schedules.ts): the whole list at once. A bad time spec or an unknown owner refuses the lot.
 r.get("/schedules", (req: OReq, res) => {
   const o = officeOf(req);
   if (!o) return res.status(404).json({ error: t("server.notFound") });
-  res.json(loadSchedules(o));
+  const now = new Date();
+  const list = loadSchedules(o);
+  res.set("x-schedule-revision", scheduleRevision(list));
+  res.json(list.map(s => ({ ...s, nextRun: s.enabled ? nextRun(s.when, now)?.getTime() ?? null : null })));
 });
 r.put("/schedules", (req: OReq, res) => {
   const o = officeOf(req);
   if (!o) return res.status(404).json({ error: t("server.notFound") });
   if (!Array.isArray(req.body)) return res.status(400).json({ error: "array of schedules expected" });
+  const revision = req.get("x-schedule-revision");
+  if (revision && revision !== scheduleRevision(loadSchedules(o))) return res.status(409).json({ error: "المواعيد اتغيّرت. جرّب تحفظ تاني." });
   const list: Schedule[] = [];
   for (const [i, x] of (req.body as Array<Record<string, unknown>>).entries()) {
     const when = String(x?.when ?? ""), owner = String(x?.owner ?? ""), title = clean(x?.title, 160);
@@ -1501,8 +2014,18 @@ r.put("/board/tasks/:id", (req: OReq, res) => {
   const o = officeOf(req), b = req.body ?? {};
   const cur = o?.board.tasks.find((x) => x.id === Number(req.params.id));
   if (!o || !cur) return res.status(404).json({ error: t("server.notFound") });
+  if (b.expectedReview !== undefined && (cur.status !== "review" || cur.updated !== b.expectedReview)) return res.status(409).json({ error: "اتقرر خلاص" });
+  if (cur.exam) return res.status(409).json({ error: t("server.method.examRules") });
   const owner = b.owner !== undefined ? o.employees.get(String(b.owner)) : undefined;
   if (b.owner !== undefined && !owner) return res.status(400).json({ error: t("server.board.taskFields") });
+  const clientError = owner && clientProblem(o, cur.client, owner);
+  if (clientError) return res.status(409).json({ error: clientError });
+  if (cur.client && owner && cur.owner !== owner.cfg.id && cur.method?.output) return res.status(409).json({ error: "افتح مهمة جديدة عند نقل تسليم عميل لموظف تاني." });
+  if (owner && cur.skill && !o.quality.validSkill(owner, cur.skill)) return res.status(409).json({ error: t("server.method.badSkill") });
+  if ((b.status === "review" || b.status === "done") && cur.status !== b.status) {
+    try { o.quality.finish(cur); }
+    catch (err) { return res.status(409).json({ error: (err as Error).message }); }
+  }
   // a running task keeps its owner: its session, turn and queue belong to them
   if (owner && owner.cfg.id !== cur.owner && (taskRunning(o, cur) || o.employees.get(cur.owner)?.currentTask === cur.id)) return res.status(409).json({ error: t("server.board.ownerRunning", { id: cur.id }) });
   if (Array.isArray(b.after)) {
@@ -1972,6 +2495,7 @@ function approvalKey(officeId: string): string | undefined {
 function requireApprovalKey(req: OReq, res: express.Response, next: express.NextFunction) {
   const o = officeOf(req);
   if (!o) { res.status(404).json({ error: t("server.notFound") }); return; }
+  if (dashboardAuthorized(req)) { res.set("Cache-Control", "no-store"); next(); return; }
   const key = approvalKey(o.def.id);
   const bearer = /^Bearer ([a-f0-9]{64})$/i.exec(req.get("authorization") ?? "")?.[1];
   if (!key || !bearer || !crypto.timingSafeEqual(Buffer.from(key, "hex"), Buffer.from(bearer, "hex")) || settings.offices.some((d) => d.id !== o.def.id && approvalKey(d.id) === key)) {
@@ -1980,6 +2504,33 @@ function requireApprovalKey(req: OReq, res: express.Response, next: express.Next
   next();
 }
 r.use("/actions", requireApprovalKey);
+r.put("/actions/:id/preview", (req: OReq, res) => {
+  const o = officeOf(req);
+  if (!o) return res.status(404).json({ error: t("server.notFound") });
+  const doc = loadActions(o), a = doc.actions.find(x => x.id === Number(req.params.id));
+  if (!a || a.status !== "pending") return res.status(409).json({ error: t("server.org.alreadyDecided", { id: req.params.id ?? "" }) });
+  if (dashboardAuthorized(req) && (req.body?.ref ?? undefined) !== a.approvalRef) return res.status(409).json({ error: "اتقرر خلاص" });
+  const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+  if (!text || text.length > 2000) return res.status(400).json({ error: t("server.method.badActionText") });
+  const before = a.preview.text;
+  let updated = text;
+  if (a.kind === "meta.publish") {
+    const p = a.payload as PublishPayload;
+    a.payload = { ...p, captions: Object.fromEntries(p.platforms.map(platform => [platform, text])) };
+    updated = p.platforms.map(platform => `${platform === "instagram" ? "Instagram" : "Facebook"}:\n${text}`).join("\n\n");
+  } else if (a.kind === "meta.reply") {
+    a.payload = { ...(a.payload as object), text };
+    const head = before.lastIndexOf("\n\n→ ");
+    updated = head < 0 ? text : `${before.slice(0, head)}\n\n→ ${text}`;
+  } else if (a.kind !== "manual") return res.status(409).json({ error: t("server.method.badActionText") });
+  if (before !== updated) {
+    a.preview.text = updated;
+    a.approvalRef = crypto.randomBytes(12).toString("hex");
+    saveActions(o, doc);
+    o.quality.lesson(o.employees.get(a.by), t("server.method.actionEdited", { before: before.slice(0, 500), after: updated.slice(0, 500) }), o.board.tasks.find(k => k.id === a.task));
+  }
+  res.json(a);
+});
 r.get("/actions", (req: OReq, res) => {
   const o = officeOf(req);
   if (!o) return res.status(404).json({ error: t("server.notFound") });
@@ -1992,7 +2543,13 @@ for (const [verb, to] of [["approve", "approved"], ["reject", "rejected"], ["sen
     if (!o) return res.status(404).json({ error: t("server.notFound") });
     const note = clean(req.body?.note, 2000) || undefined;
     if (to === "sent_back" && !note) return res.status(400).json({ error: "a note is required to send a request back" });
-    const r2 = decideAction(o, Number(req.params.id), to, note);
+    const ref = typeof req.body?.ref === "string" ? req.body.ref : undefined;
+    const id = Number(req.params.id);
+    if (dashboardAuthorized(req)) {
+      const snapshot = loadActions(o).actions.find(a => a.id === id);
+      if (snapshot && snapshot.approvalRef !== ref) return res.status(409).json({ error: "اتقرر خلاص" });
+    }
+    const r2 = decideAction(o, id, to, note, ref);
     if (!r2.ok) return res.status(r2.status).json({ error: r2.error });
     res.json(r2.a);
   });
@@ -2012,7 +2569,7 @@ r.get("/actions/:id/image/:n", (req: OReq, res) => {
 r.get("/capabilities", (req: OReq, res) => {
   const o = officeOf(req);
   if (!o) return res.status(404).json({ error: t("server.notFound") });
-  res.json(capabilitiesNow(o));
+  res.json(capabilitiesNow(o).map(c => ({ ...c, holders: [...o.employees.values()].filter(e => toolsOf(e.cfg).includes(c.id)).map(e => e.cfg.id) })));
 });
 // the Phase 2 addresses, for one release
 r.all(/^\/hr\/proposals(.*)$/, (req: OReq, res) => res.redirect(308, req.originalUrl.replace("/hr/proposals", "/org/proposals")));
@@ -2062,12 +2619,15 @@ async function saveEmployee(o: OfficeRt, e: Employee, cfg: EmployeeConfig) {
 async function editEmployee(o: OfficeRt, e: Employee, patch: Change, _by: string): Promise<void> {
   let cfg: EmployeeConfig = { ...e.cfg };
   if (patch.prompt) cfg.systemPrompt = patch.prompt;
+  if (patch.clients) cfg.clients = patch.clients;
   if (patch.role) cfg.role = patch.role;
   if (patch.department) cfg.department = patch.department;
   if (patch.model) cfg.model = pickModel(patch.model) ?? cfg.model;
   if (patch.fallbackModel) cfg.fallbackModel = pickModel(patch.fallbackModel) ?? cfg.fallbackModel;
   if (patch.capabilities) cfg = applyCapabilities(cfg, patch.capabilities);
+  if (patch.skills) cfg.officeSkills = patch.skills;
   await saveEmployee(o, e, cfg);
+  if (patch.skills) o.quality.sync(e);
 }
 async function fireEmployee(o: OfficeRt, e: Employee, by: string): Promise<{ archived: string | null }> {
   await e.dispose();
@@ -2300,7 +2860,7 @@ function askSummary(r: { title: string; description?: string; input: Record<stri
 
 function startMeeting(o: OfficeRt, topic: string, ids: string[], interruptBusy: boolean) {
   if (o.meeting?.active) return;
-  const people = ids.map((id) => o.employees.get(id)).filter((e): e is Employee => !!e && !e.inMeeting);
+  const people = ids.map((id) => o.employees.get(id)).filter((e): e is Employee => !!e && !e.inMeeting && !e.externalBlocked);
   if (!people.length) return;
   const m = new Meeting(topic, people, o.store, o.def.cwd);
   o.meeting = m;

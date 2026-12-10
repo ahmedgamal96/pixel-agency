@@ -1,13 +1,17 @@
+import { remoteSkillUrl } from "../server/skill-sources.js";
 import type { Task } from "../server/board.js";
 import type { Quota, Window } from "../server/quota.js";
 import type { Proposal, HireSpec, ScheduleSpec, Change } from "../server/org.js";
 import type { Capability } from "../server/capabilities.js";
 import type { Action } from "../server/approvals.js";
+import type { ExamResult } from "../server/exams.js";
+import type { QualityOffice, Regression } from "../server/quality-office.js";
+import { skillChanges } from "../server/quality-office.js";
 
 // What the bot says. Pure: boards, quotas and clocks come in, text and button payloads go out. The bot has one reader
 // (Ahmed), so the Arabic texts live here instead of in locales/.
 
-export interface Member { id: string; name: string; department?: string | null; role?: string; model?: string | null; capabilities?: string[]; founder?: boolean; manager?: boolean; status?: string }
+export interface Member { id: string; name: string; department?: string | null; role?: string; model?: string | null; capabilities?: string[]; founder?: boolean; manager?: boolean; status?: string; skills?: string[]; clients?: string[]; trainee?: boolean }
 export interface BoardView { tasks: Task[] }
 export interface Button { text: string; data: string }
 
@@ -19,7 +23,8 @@ const STATUS: Record<string, string> = { todo: "مستنية", doing: "شغال�
 const hhmm = (ms: number) => { const d = new Date(ms); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
 const nameOf = (employees: Member[], id: string) => employees.find((e) => e.id === id)?.name ?? id;
 const lastNote = (k: Task) => k.notes[k.notes.length - 1]?.text.replace(/\s+/g, " ").slice(0, 300) ?? "";
-export const taskLine = (k: Task, employees: Member[]) => `#${k.id} ${k.title} — ${nameOf(employees, k.owner)} (${STATUS[k.status]})`;
+const clientTitle = (item: { client?: string; clientName?: string }) => item.client ? `العميل · ${item.clientName ?? item.client}\n` : "";
+export const taskLine = (k: Task, employees: Member[]) => `${k.client ? `[${k.clientName ?? k.client}] ` : ""}#${k.id} ${k.title} — ${nameOf(employees, k.owner)} (${STATUS[k.status]})`;
 
 export function statusReport(board: BoardView, quota: Quota, employees: Member[]): string {
   const out = [`📋 المكتب فيه ${employees.length} موظف`];
@@ -52,8 +57,20 @@ export function usageLines(quota: Quota): string[] {
   return lines.length ? lines : ["لسه مفيش أرقام استهلاك."];
 }
 
+function clientReport(tasks: Task[], employees: Member[]) {
+  const clients = new Map<string, Task[]>();
+  for (const task of tasks) {
+    const key = task.clientName ?? task.client ?? "شغل المكتب";
+    const current = clients.get(key) ?? [];
+    current.push(task);
+    clients.set(key, current);
+  }
+  return [...clients].flatMap(([name, rows]) => [`🏢 ${name}`, ...rows.map(task => "  • " + taskLine({ ...task, client: undefined }, employees))]).join("\n");
+}
 export function morningReport(board: BoardView, quota: Quota, employees: Member[]): string {
   const out = ["☀️ صباح الخير، ده شغل النهارده:", ""];
+  const active = board.tasks.filter(k => k.status === "todo" || k.status === "doing");
+  if (active.some(k => k.client)) return [...out, clientReport(active, employees), "", "📊 الاستهلاك:", ...usageLines(quota)].join("\n");
   const depts = [...new Set(employees.map((e) => e.department || ""))];
   for (const d of depts) {
     const people = employees.filter((e) => (e.department || "") === d)
@@ -74,6 +91,7 @@ export function morningReport(board: BoardView, quota: Quota, employees: Member[
 export function eveningReport(board: BoardView, quota: Quota, employees: Member[], since: number): string {
   const moved = board.tasks.filter((k) => k.updated >= since && (k.status === "done" || k.status === "review" || k.status === "blocked"));
   const out = ["🌙 تقرير آخر اليوم:", ""];
+  if (moved.some(k => k.client)) return [...out, clientReport(moved, employees), "", "📊 الاستهلاك:", ...usageLines(quota)].join("\n");
   for (const st of ["done", "review", "blocked"] as const) {
     const list = moved.filter((k) => k.status === st);
     if (!list.length) continue;
@@ -87,14 +105,61 @@ export function eveningReport(board: BoardView, quota: Quota, employees: Member[
 
 export function reviewCard(task: Task, ownerName: string): { text: string; buttons: Button[] } {
   const note = lastNote(task);
+  const check = task.method?.checks.at(-1);
+  const method = [task.method?.output && `المخرج · ${task.method.output.split("/").at(-1)}`,
+    check && `الفحص الذاتي · ${check.score}/100`, task.method?.noCriteria && "الفحص الذاتي اتخطّى عشان المهارة مفيهاش معايير.",
+    task.method?.failed?.length && `لم يجتز الفحص الذاتي · المعايير ${task.method.failed.join("، ")}`,
+  ].filter(Boolean).join("\n");
   return {
-    text: `👀 مهمة #${task.id} «${task.title}» من ${ownerName} مستنية موافقتك.${note ? `\n\n${note}` : ""}`,
+    text: `${clientTitle(task)}👀 مهمة #${task.id} «${task.title}» من ${ownerName} مستنية موافقتك.${method ? `\n${method}` : ""}${note ? `\n\n${note}` : ""}`,
     buttons: [
       { text: "✅ موافق", data: `ap:${task.id}` },
       { text: "❌ رفض", data: `rj:${task.id}` },
       { text: "✏️ رجعها بتعديل", data: `sb:${task.id}` },
     ],
   };
+}
+
+export const qualityHelp = ["/quality — تقرير جودة الشغل لآخر 7 أيام", "/exam <id الموظف> <skill> — شغّل امتحان مهارة", "/action-edit <رقم الطلب> <النص> — عدّل نص طلب مستني الموافقة"];
+export const briefReplyPrompt = "اكتب إجابات البريف في رسالة واحدة. المكتب هيكمّل نفس المهمة بعدها.";
+export const briefResumed = (id: number) => `إجابات البريف اتحفظت للمهمة #${id}، والمهمة رجعت للتنفيذ.`;
+export const examNotePrompt = "ابعت ملاحظتك في رسالة واحدة عشان تتسجل ونعيد الامتحان.";
+export const examDecisionText = (approve: boolean) => approve ? "تم اعتماد الامتحانات وتفعيل شغل الموظف." : "ملاحظتك اتسجلت والامتحان اتطلب تاني.";
+export const examUsage = "اكتب /exam <id الموظف> <skill>.";
+export const examStarted = (count: number) => `اتجهز ${count} اختبار للموظف.`;
+export const actionEditUsage = "اكتب /action-edit <رقم الطلب> <النص الجديد>.";
+export const actionEdited = "تم تعديل النص. هيوصلك كارت جديد للموافقة.";
+
+export function briefCard(k: Task, names: Member[]) {
+  const brief = k.method?.brief;
+  return { text: [`${clientTitle(k)}أسئلة البريف · #${k.id} ${k.title} · ${nameOf(names, k.owner)}`, ...(brief?.questions ?? []).map((q, i) => `${i + 1}. ${q}`)].join("\n").slice(0, 3800),
+    buttons: [{ text: "جاوب على الأسئلة", data: `qa:${k.id}:${brief?.askedAt ?? 0}` }] };
+}
+
+export function examCard(r: ExamResult, names: Member[], scoped = false) {
+  const trainee = names.find(member => member.id === r.employee)?.trainee;
+  const label = r.passed ? "اجتاز الامتحان" : "الامتحان محتاج إعادة";
+  const rows = r.cases.map(c => `${c.id} · ${c.score}/100${c.missingPoints.length ? ` · ناقص ${c.missingPoints.join("، ")}` : ""}`);
+  return { text: [`${label} · ${nameOf(names, r.employee)} · ${r.skill} · ${r.score}/100`, ...rows].join("\n").slice(0, 3800),
+    buttons: scoped ? [
+      ...(r.passed ? [{ text: "اعتمد المهارة", data: `eas:${r.id}` }] : []),
+      { text: "إعادة امتحان المهارة", data: `ers:${r.id}` },
+    ] : [ ...(trainee && r.passed ? [{ text: "اعتمد النتيجة", data: `ea:${r.employee}` }] : []), { text: "إعادة الامتحان", data: `er:${r.employee}` } ] };
+}
+
+export function regressionReport(r: Regression, names: Member[]) {
+  return [`نتيجة امتحان نزلت بعد تعديل ${r.skill}`, ...r.lower.map(item => `${nameOf(names, item.employee)} · ${item.before}/100 → ${item.after}/100`)].join("\n");
+}
+
+export function weeklyQuality(stats: ReturnType<QualityOffice["stats"]>, names: Member[]) {
+  const rows = stats.rows.filter(row => !row.skill);
+  const lines = names.map(name => {
+    const row = rows.find(x => x.employee === name.id);
+    const rate = row?.finished ? `${Math.round(row.firstPass * 100 / row.finished)}%` : "—";
+    return `${name.name} · قبول من أول مرة ${rate} · رجعت ${row?.sentBack ?? 0} · متوسط الفحص ${row?.avgSelfCheck || "—"} · آخر امتحان ${row?.lastExam ?? "—"}`;
+  });
+  const lessons = stats.lessons.slice(0, 8).map(({ skill, count }) => `${skill} (${count})`);
+  return ["جودة الشغل · آخر 7 أيام", ...lines, ...(lessons.length ? [`أكتر مهارات اتسجل عليها دروس · ${lessons.join("، ")}`] : [])].join("\n");
 }
 
 export function problemCard(task: Task | null, quota: Quota): string {
@@ -130,6 +195,7 @@ function hireLines(h: HireSpec, caps: Capability[], pad = ""): string[] {
     `${pad}الوظيفة: ${h.role} — القسم: ${h.department}`,
     `${pad}الموديل: ${h.model ?? "الافتراضي"}${h.fallbackModel ? ` (البديل: ${h.fallbackModel})` : ""}`,
     `${pad}الصلاحيات: ${capsWords(h.capabilities, caps)}`,
+    ...(h.skills?.length ? [`${pad}مهارات المكتب · ${h.skills.join("، ")}`] : []),
     ...scheduleLines(h.schedules, pad),
   ];
 }
@@ -143,18 +209,77 @@ function changeLines(c: Change, now: Member | undefined, caps: Capability[]): st
   if (c.model !== undefined) arrow("الموديل", now?.model, c.model);
   if (c.fallbackModel !== undefined) out.push(`الموديل البديل: → ${c.fallbackModel || "مفيش"}`);
   if (c.capabilities !== undefined) arrow("الصلاحيات", capsWords(now?.capabilities, caps), capsWords(c.capabilities, caps));
+  if (c.skills !== undefined) arrow("المهارات", now?.skills?.join("، "), c.skills.join("، ") || "—");
   if (c.schedules !== undefined) out.push(c.schedules.length ? "المواعيد الجديدة (بدل القديمة):" : "المواعيد: هتتلغي كلها", ...scheduleLines(c.schedules, "  "));
   if (c.prompt !== undefined) out.push("", `التعليمات الجديدة: ${clip(c.prompt)}`);
   return out;
 }
 
 // One founder proposal for Ahmed: what, for whom, the founder's reason, and what exactly changes.
-export function proposalCard(p: Proposal, names: Member[], caps: Capability[] = []): { text: string; buttons: Button[] } {
+export interface ProposalCard { text: string; buttons: Button[]; parts?: string[] }
+export function skillCard(p: Proposal): ProposalCard {
+  const skill = p.skill!;
+  const parts = skillChanges(skill.before, skill.content).map(section => `${section.name}\nقبل\n${section.before || "—"}\nبعد\n${section.after || "—"}`);
+  return { text: `اقتراح #${p.id} · ${skill.before ? "تعديل" : "مهارة جديدة"} · ${skill.name}\n${p.reason}`, parts,
+    buttons: [{ text: "✅ موافق", data: `oa:${p.id}` }, { text: "❌ رفض", data: `or:${p.id}` }] };
+}
+
+const scoutFlags: Record<string, string> = {
+  allowedTools: "صلاحيات أدوات متشالة من نسخة المكتب", download: "تعليمات تنزيل", pipeToShell: "تنزيل موصول بأمر Shell",
+  eval: "تنفيذ ديناميكي", encoded: "فك ترميز", destructive: "أوامر حذف أو كتابة حساسة", privilege: "أوامر بصلاحيات مرتفعة",
+};
+
+export function importCard(p: Proposal, names: Member[]): ProposalCard {
+  const s = p.scouting!;
+  const title = p.kind === "skill_update" ? "تحديث مهارة" : "استيراد مهارة";
+  const parts: string[] = [];
+  const lines = [`اقتراح #${p.id} · ${title} · ${s.name}`, `${s.source.repo}@${s.source.sha.slice(0, 7)}`, remoteSkillUrl(s.source),
+    `الرخصة · ${s.source.license}`, `السبب · ${p.reason.slice(0, 800)}`];
+  if (s.matched.length) lines.push(`احتياج الفريق · ${s.matched.join(" · ").slice(0, 500)}`);
+  const who = p.kind === "skill_update" ? names.filter(e => e.skills?.includes(s.name)).map(e => e.name) : s.assign.map(id => nameOf(names, id));
+  if (who.length) lines.push(`التدريب · ${who.join("، ").slice(0, 500)}`);
+  if (s.cases?.length) lines.push(`الامتحان · ${s.cases.length} حالات`);
+  if (s.flags.length) lines.push("فحص الملفات · " + [...new Set(s.flags.map(f => scoutFlags[f.flag] ?? f.flag))].join("، "));
+  if (s.scripts.length) {
+    lines.push(`${s.scripts.length} ملفات Scripts محفوظة في أرشيف المصدر، من غير تشغيل.`);
+    for (let i = 0; i < s.scripts.length; i += 10) parts.push("ملفات المصدر التنفيذية\n" + s.scripts.slice(i, i + 10).join("\n"));
+  }
+  if (s.conflicts?.length) lines.push("أقسام محتاجة مراجعتك · " + s.conflicts.join("، ").slice(0, 500));
+  for (const change of s.changes ?? []) parts.push(`${change.heading}\nقبل\n${change.before || "—"}\nبعد\n${change.after || "—"}`);
+  return { text: lines.join("\n").slice(0, 3800), parts, buttons: [
+    { text: "شوف المهارة", data: `os:${p.id}` }, { text: "✅ موافق", data: `oa:${p.id}` }, { text: "❌ رفض", data: `or:${p.id}` },
+  ] };
+}
+
+export function sourceCard(p: Proposal): ProposalCard {
+  const source = p.skillSource!;
+  return { text: [`اقتراح مصدر GitHub #${p.id}`, source.repo, `المجلد · ${source.path || "/"}`, source.note, p.reason].filter(Boolean).join("\n"),
+    buttons: [{ text: "✅ موافق", data: `oa:${p.id}` }, { text: "❌ رفض", data: `or:${p.id}` }] };
+}
+
+export function clientCard(p: Proposal): ProposalCard {
+  const client = p.client!;
+  const map = Object.entries(client.map.deliver).map(([key, val]) => `${key} → ${val}`);
+  return { text: [`العميل · ${client.name}`, `تجهيز عميل #${p.id} · ${client.kind === "leads" ? "Leads" : "عميل"}`, client.folder,
+    `الخدمات · ${client.services.join("، ") || "—"}`, `KPIs · ${client.kpis.join("، ") || "مش معروف — اسأل أحمد"}`,
+    `الفريق · ${[...client.team.map(e => e.employee + " · " + e.role), ...client.hires?.map(e => e.name + " · " + e.role) ?? []].join("، ")}`,
+    ...map, p.reason].join("\n").slice(0, 3800),
+    buttons: [{ text: "✅ موافق", data: `oa:${p.id}` }, { text: "❌ رفض", data: `or:${p.id}` }, { text: "رجّع بملاحظة", data: `cr:${p.id}` }] };
+}
+
+export function proposalCard(p: Proposal, names: Member[], caps: Capability[] = []): ProposalCard {
+  if (p.client) return clientCard(p);
+  if (p.clientPrefs) return { text: `تفضيلات العميل · ${p.clientPrefs.id}\n${p.clientPrefs.text}\n${p.reason}`.slice(0, 3800),
+    buttons: [{ text: "✅ موافق", data: `oa:${p.id}` }, { text: "❌ رفض", data: `or:${p.id}` }] };
+  if (p.scouting) return importCard(p, names);
+  if (p.skillSource) return sourceCard(p);
+  if (p.skill) return skillCard(p);
   const who = nameOf(names, p.by), target = nameOf(names, p.target ?? "");
-  const head = p.kind === "hire" ? "تعيين موظف جديد" : p.kind === "edit" ? `تعديل ${target}` : p.kind === "retire" ? `إنهاء خدمة ${target}` : `تعيين ${target} مدير`;
+  const head = p.retrain ? `إعادة تدريب ${target} · ${p.retrain.skill}` : p.exam ? `امتحان ${p.exam.skill}` : p.kind === "hire" ? "تعيين موظف جديد" : p.kind === "edit" ? `تعديل ${target}` : p.kind === "retire" ? `إنهاء خدمة ${target}` : `تعيين ${target} مدير`;
   const lines = [`🧑‍💼 ${p.delegated ? "اقتراح التوظيف" : "اقتراح المؤسِّس"} #${p.id} من ${who}: ${head}`];
   if (p.kind === "hire" && p.hire) lines.push(`الاسم: ${p.hire.name}`, ...hireLines(p.hire, caps));
   if (p.kind === "edit" && p.change) lines.push(...changeLines(p.change, names.find((m) => m.id === p.target), caps));
+  if (p.exam) lines.push(...p.exam.cases.map(c => `• ${c.title} · ${c.required.length} نقاط مطلوبة`));
   lines.push("", `السبب: ${p.reason}`);
   if (p.kind === "hire" && p.hire?.prompt) lines.push("", `التعليمات: ${clip(p.hire.prompt)}`);
   return { text: lines.join("\n"), buttons: [{ text: "✅ موافق", data: `oa:${p.id}` }, { text: "❌ رفض", data: `or:${p.id}` }] };
@@ -202,7 +327,7 @@ export function actionCard(a: Action, employeeName: string, caps: Capability[] =
     lines.push("", `📝 النص كامل في ${parts.length} رسايل فوق`);
   }
   const id = a.approvalRef ? `${a.id}:${a.approvalRef}` : String(a.id);
-  return { text: lines.join("\n"), parts, buttons: [{ text: "✅ موافق", data: `xa:${id}` }, { text: "❌ رفض", data: `xr:${id}` }, { text: "✏️ رجّعه بتعديل", data: `xs:${id}` }] };
+  return { text: clientTitle(a) + lines.join("\n"), parts, buttons: [{ text: "✅ موافق", data: `xa:${id}` }, { text: "❌ رفض", data: `xr:${id}` }, { text: "✏️ رجّعه بتعديل", data: `xs:${id}` }] };
 }
 export function actionOutcome(a: Action): string | undefined {
   if (a.status === "done") return `✅ الطلب #${a.id} اتنفذ: ${a.summary}${a.result?.text ? `\n${a.result.text}` : ""}${a.result?.links.length ? `\n${a.result.links.join("\n")}` : ""}`;

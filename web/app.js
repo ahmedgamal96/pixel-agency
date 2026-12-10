@@ -75,16 +75,31 @@ function mergeRoster(officeId, list, info) {
   state.offices.set(officeId, { info: info ?? prev?.info ?? { id: officeId, name: officeId }, employees, meeting: prev?.meeting ?? null, board: prev?.board ?? null, costs: prev?.costs ?? null, progress: prev?.progress ?? null, layout: prev?.layout ?? null });
 }
 
+function applyRenderStyle(style) {
+  document.documentElement.dataset.theme = localStorage.getItem("po.admin.theme") === "dark" ? "dark" : "light";
+  office.setRenderStyle(style ?? "smooth");
+  document.body.classList.toggle("smooth-office", office.renderStyle === "smooth");
+  $("setRenderStyle").value = office.renderStyle;
+}
+function syncDashboardLink() {
+  const id = state.selected;
+  const route = id ? "/admin/team/" + encodeURIComponent(id) : "/admin";
+  $("dashboardLink").href = route + "?" + new URLSearchParams({ office: state.office });
+}
+
 function showOffice(officeId, keepChat = false) {
   if (!state.offices.has(officeId)) officeId = state.offices.keys().next().value;
   const changed = officeId !== state.office;
   state.office = officeId;
+  syncDashboardLink();
   localStorage.setItem("po.office", officeId);
   if (changed && !keepChat) closeChat();
   if (changed && typeof layoutEditor !== "undefined" && layoutEditor.active) layoutEditor.cancel(true); // another office: leave the editor
   const o = cur();
   setTabTitle({ office: o.info.name });
   office.setTheme(o.info.theme || "default");
+  applyRenderStyle(o.info.renderStyle);
+  office.setVisualBoard(o.board);
   if (typeof layoutEditor === "undefined" || !layoutEditor.active) office.setLayoutDoc(o.layout); // furniture; while editing, the office keeps the draft
   office.setEmployees([...o.employees.values()], state.entering);
   if (state.entering) { for (const id of state.entering) { const e = o.employees.get(id); if (e) toast(t("ui.toast.hired", { name: e.name })); } state.entering = null; }
@@ -122,7 +137,7 @@ function handle(m) {
   if (m.type === "init") {
     // a reconnect: whatever happened while we were away is missing from the chats already loaded, so fetch them again when opened
     if (state.inited) for (const o of state.offices.values()) for (const e of o.employees.values()) e.loaded = false;
-    for (const o of m.offices) { mergeRoster(o.id, o.employees, { id: o.id, name: o.name, cwd: o.cwd, theme: o.theme }); state.offices.get(o.id).meeting = o.meeting ?? null; state.offices.get(o.id).board = o.board ?? null; }
+    for (const o of m.offices) { mergeRoster(o.id, o.employees, { id: o.id, name: o.name, cwd: o.cwd, theme: o.theme, renderStyle: o.renderStyle }); state.offices.get(o.id).meeting = o.meeting ?? null; state.offices.get(o.id).board = o.board ?? null; }
     const hired = params.get("hired");
     if (hired && !state.inited) { state.entering = new Set([hired]); history.replaceState(null, "", `/?office=${encodeURIComponent(state.office)}`); }
     if ("quota" in m) state.quota = m.quota;
@@ -130,13 +145,23 @@ function handle(m) {
     state.inited = true;
     showOffice(state.office, true);
     const open = params.get("open");
-    if (open && cur().employees.has(open) && !state.selected) { openChat(open); history.replaceState(null, "", `/?office=${encodeURIComponent(state.office)}`); }
+    if (open && cur().employees.has(open) && !state.selected) {
+      openChat(open);
+      const draft = params.get("message");
+      if (draft && !input.value) { input.value = draft.slice(0, 4096); autoGrow(); }
+    }
+    if (!state.deepLink) {
+      state.deepLink = true;
+      const task = Number(params.get("task"));
+      if (Number.isSafeInteger(task) && task > 0) openTask(task);
+      if (params.has("tools")) $("btnTools").click();
+    }
     return;
   }
   if (m.type === "offices") {
     PO.multiOffice = m.multiOffice;
     const seen = new Set();
-    for (const o of m.offices) { seen.add(o.id); mergeRoster(o.id, o.employees, { id: o.id, name: o.name, cwd: o.cwd, theme: o.theme }); }
+    for (const o of m.offices) { seen.add(o.id); mergeRoster(o.id, o.employees, { id: o.id, name: o.name, cwd: o.cwd, theme: o.theme, renderStyle: o.renderStyle }); }
     for (const id of [...state.offices.keys()]) if (!seen.has(id)) state.offices.delete(id);
     showOffice(state.offices.has(state.office) ? state.office : m.offices[0]?.id, true);
     if (!$("settingsModal").hidden) renderOfficeList();
@@ -150,8 +175,14 @@ function handle(m) {
     return;
   }
   if (m.type === "meeting" || m.type === "meeting_entry") { meetingUI.onMessage(m); return; }
+  if (m.type === "render_style") {
+    const o = state.offices.get(m.office);
+    if (o) o.info.renderStyle = m.style;
+    if (m.office === state.office) { applyRenderStyle(m.style); renderRoster(); }
+    return;
+  }
   if (m.type === "model_selection") { panelsChanged("model_selection", m.office); return; }
-  if (m.type === "board") { const o = state.offices.get(m.office); if (o) { o.board = m.board; boardUI.refresh(m.office); if (m.office === state.office) renderIdeaCtx(); } panelsChanged("board", m.office); return; }
+  if (m.type === "board") { const o = state.offices.get(m.office); if (o) { o.board = m.board; boardUI.refresh(m.office); if (m.office === state.office) { office.setVisualBoard(m.board); renderIdeaCtx(); } } panelsChanged("board", m.office); return; }
   // spend today and the daily cap; plan limits (global); one line of the office's activity log
   if (m.type === "costs") { const o = state.offices.get(m.office); if (o) o.costs = { today: m.today, todayTokens: m.todayTokens, cap: m.cap }; panelsChanged("costs", m.office); return; }
   // furniture moved (in this or another browser): the office rebuilds spots, desks and paths; an open editor keeps its draft until it is left
@@ -162,7 +193,7 @@ function handle(m) {
   }
   if (m.type === "progress") { const o = state.offices.get(m.office); if (o) o.progress = m.progress; panelsChanged("progress", m.office); return; }
   if (m.type === "quota") { state.quota = m.quota; panelsChanged("quota"); return; }
-  if (m.type === "activity") { panelsChanged("activity", m.office, m.event); return; }
+  if (m.type === "activity") { if (m.office === state.office) window.POSmooth.effect(office, m.event); panelsChanged("activity", m.office, m.event); return; }
   // something the server could not do for us (a websocket request that failed): say so instead of failing silently
   if (m.type === "error") { if (lastSend && m.id === lastSend.emp && Date.now() - lastSend.ts < 8000 && !input.value.trim()) { input.value = lastSend.text; autoGrow(); lastSend = null; } toast(t("ui.toast.error", { message: m.error || "?" })); return; }
   const e = employeesOf(m.office)?.get(m.id);
@@ -270,12 +301,13 @@ function handle(m) {
       break;
     case "usage":
       e.context = m.context; e.task = m.task;
+      if (current) office.setVisualEmployee(e.id, { task: m.task });
       if (selected) renderHead(e);
       break;
     case "result":
       e.cost = m.cost;
       if (m.context !== undefined) e.context = m.context;
-      if (m.model) e.model = m.model;
+      if (m.model) { e.model = m.model; if (current) office.setVisualEmployee(e.id, { model: m.model }); }
       if (selected) renderHead(e);
       else if (m.durationMs > 0 && !meetingUI.has(e.id)) toast(t("ui.toast.done", { name: e.name }));
       if (current) renderRoster();
@@ -358,6 +390,7 @@ function openChat(id) {
   const e = cur()?.employees.get(id);
   if (!e) return;
   state.selected = id;
+  syncDashboardLink();
   e.unread = 0;
   office.setUnread(id, 0);
   office.setSelected(id);
@@ -376,6 +409,7 @@ function closeChat() {
   clearAttachments();
   clearIdeaCtx();
   state.selected = null;
+  syncDashboardLink();
   office.setSelected(null);
   document.body.classList.remove("chat-open");
   endStream();

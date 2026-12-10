@@ -7,6 +7,9 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Silkscreen&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="/tokens.css" />
+  <link rel="stylesheet" href="/fonts/plex.css" />
+  <link rel="stylesheet" href="/render/smooth/office.css" />
   <link rel="stylesheet" href="panels.css" />
   <link rel="stylesheet" href="shop.css" />
   <link rel="stylesheet" href="integrations.css" />
@@ -50,6 +53,7 @@
       <button class="icon-btn small" id="btnGuide" type="button" data-i18n-title="ui.guide.btn" data-i18n-aria="ui.guide.btn">?</button>
       <button class="icon-btn small" id="btnSettings" type="button" data-i18n-title="ui.settings.btn">⚙</button>
     </div>
+    <a class="btn small" id="dashboardLink" href="/admin" data-i18n="ui.dashboard"></a>
     <button class="btn small" id="btnBoard" data-i18n-title="ui.board.buttonTip"><span>📋</span> <span data-i18n="ui.board.button"></span><span class="badge" id="boardBadge" hidden></span></button>
     <button class="btn small" id="btnMeeting" data-i18n-title="ui.meeting.buttonTip"><span>👥</span> <span data-i18n="ui.meeting.button"></span></button>
     <a class="btn primary small" id="hireLink" href="hire.html" data-i18n="ui.hireButton">+ Hire</a>
@@ -144,6 +148,7 @@
         <details class="board-new"><summary><span data-i18n="ui.board.newTask"></span></summary><form id="newTaskForm" class="board-form">
           <div class="board-row"><input id="newTaskTitle" maxlength="160" required data-i18n-ph="ui.board.taskTitle" /><select id="newTaskOwner"></select></div>
           <textarea id="newTaskDetail" rows="2" data-i18n-ph="ui.board.taskDetail"></textarea>
+          <label class="board-row"><span data-i18n="ui.board.quality.skill"></span><select id="newTaskSkill"></select></label>
           <label class="check"><input type="checkbox" id="newTaskReview" /> <span data-i18n="ui.board.needsReviewLong"></span></label>
           <div class="actions"><small class="muted" data-i18n="ui.board.addHint"></small><button class="btn primary small" type="submit" data-i18n="ui.board.add"></button></div>
         </form></details>
@@ -269,6 +274,9 @@
         </form>
       </section>
       <section class="set-pane" data-pane="office" hidden>
+        <label class="field"><span data-i18n="ui.settings.renderStyle"></span>
+          <select id="setRenderStyle"><option value="smooth" data-i18n="ui.settings.renderSmooth"></option><option value="pixel" data-i18n="ui.settings.renderPixel"></option></select>
+        </label>
         <p class="muted set-intro" id="setOfficeName"></p>
         <h3 data-i18n="ui.settings.modeTitle"></h3>
         <div class="board-mode set-mode" id="setMode">
@@ -363,6 +371,15 @@
   <script src="layout.js"></script>
   <script src="market.js"></script>
   <script src="office.js"></script>
+  <script src="/render/pixel.js"></script>
+  <script src="/render/smooth/tokens.js"></script>
+  <script src="/render/smooth/poses.js"></script>
+  <script src="/render/smooth/people.js"></script>
+  <script src="/render/smooth/world.js"></script>
+  <script src="/render/smooth/furniture.js"></script>
+  <script src="/render/smooth/overlays.js"></script>
+  <script src="/render/smooth/effects.js"></script>
+  <script src="/render/smooth/index.js"></script>
   <script src="shared.js"></script>
   <script src="app.js"></script>
   <script src="layouteditor.js"></script>

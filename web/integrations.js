@@ -322,7 +322,7 @@ const integrationMarket = (() => {
   const btn = document.getElementById("btnIntegrations");
   if (btn) btn.onclick = () => (open ? close() : openMarket());
   const deep = params.get("settings") === "integrations" ? "" : params.get("integrations");
-  if (deep !== null) openMarket(deep ? { id: deep } : {});
+  if (deep !== null) openMarket(deep && deep !== "1" ? { id: deep } : {});
   return { open: openMarket, close, isOpen: () => open };
 })();
 window.integrationMarket = integrationMarket;

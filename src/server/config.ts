@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_SKILL_SOURCES, normalizeSource, sourceKey, type SkillSource } from "./skill-sources.js";
 import { isObject, readJsonSafe, writeJsonAtomicSync } from "./fsutil.js";
 
 // Package root (where web/, locales/, templates/ live) — works from src/ (tsx) and dist/ (built).
@@ -35,6 +36,9 @@ export interface OfficeSettings {
   multiOffice: boolean;
   offices: OfficeDef[];
   awakeWindow?: { from: string; to: string }; // local HH:MM; the Mac stays awake inside it (macOS caffeinate). Default 23:00–11:00
+  skillSources: SkillSource[];
+  scoutDaily: string | false;
+  clientsRoot: string | null;
   maxEmployees: number; // the most people an office may have through HR proposals (the boss's own hires are not capped). Default 12
 }
 
@@ -163,6 +167,12 @@ export function loadSettings(R: Root): OfficeSettings {
     compactAtTokens: ((n) => (n > 0 ? Math.max(100000, n) : 0))(Number(process.env.PIXEL_OFFICE_COMPACT_AT ?? merged.compactAtTokens ?? 190000) || 0),
     taskSessions: merged.taskSessions !== false,
     manualModel: typeof raw.manualModel === "string" ? raw.manualModel.trim() || undefined : undefined,
+    skillSources: Array.isArray(raw.skillSources) ? [...new Map(raw.skillSources.flatMap(s => {
+      const known = normalizeSource(s);
+      return known ? [[sourceKey(known), known] as const] : [];
+    })).values()].slice(0, 50) : [...DEFAULT_SKILL_SOURCES],
+    scoutDaily: raw.scoutDaily === false ? false : typeof raw.scoutDaily === "string" && /^daily (?:[01]?[0-9]|2[0-3]):[0-5][0-9]$/.test(raw.scoutDaily) ? raw.scoutDaily : "daily 06:00",
+    clientsRoot: typeof raw.clientsRoot === "string" && raw.clientsRoot.trim() ? abs(raw.clientsRoot) : null,
     multiOffice,
     offices,
     maxEmployees: ((n) => (Number.isInteger(n) && n > 0 ? n : 12))(Number(merged.maxEmployees)),

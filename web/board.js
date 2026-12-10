@@ -176,7 +176,13 @@ const boardUI = (() => {
   const ownerOptions = (selected, withAll) => (withAll ? `<option value="">${escapeHtml(t("ui.board.filterAll"))}</option>` : "") + emps().map((e) => `<option value="${escapeHtml(e.id)}"${e.id === selected ? " selected" : ""}>${escapeHtml(e.name)} — ${escapeHtml(e.role)}</option>`).join("");
 
   // ---------- tasks ----------
-  function renderTasks() { renderTaskList(); renderDrawer(); }
+  function renderTaskSkills() {
+    const select = $("newTaskSkill"), current = select.value;
+    const skills = emp($("newTaskOwner").value)?.skills ?? [];
+    select.replaceChildren(new Option(t("ui.board.quality.noSkill"), ""), ...skills.map(skill => new Option(skill, skill)));
+    if (skills.includes(current)) select.value = current;
+  }
+  function renderTasks() { renderTaskList(); renderTaskSkills(); renderDrawer(); }
   function renderTaskList() {
     $("taskOwnerFilter").innerHTML = ownerOptions(ownerFilter, true);
     $("taskShowDone").checked = showDone;
@@ -352,12 +358,19 @@ const boardUI = (() => {
     if (!r || (!r.loading && r.at !== k.updated)) loadRuns(k); // fetched once per change of the task, not polled
     if (tsOpen && !tsCache.has(k.id)) loadTranscript(k.id);
     const owner = emp(k.owner), alert = alertOf(k), running = k.status === "doing";
+    const method = k.method, check = method?.checks?.at(-1);
+    const quality = [k.stage && t("ui.board.quality.stages." + k.stage), k.skill, method?.output?.split("/").at(-1),
+      check && t("ui.board.quality.score", { n: check.score }), method?.noCriteria && t("ui.board.quality.noCriteria"),
+      method?.failed?.length && t("ui.board.quality.failed"),
+    ].filter(Boolean).join(" · ");
     const others = board().tasks.filter((x) => x.id !== k.id);
     const deps = (k.after || []).map((d) => { const x = others.find((o) => o.id === d); return `<span class="chip dep${x?.status === "done" ? " working" : ""}" title="${escapeHtml(x?.title || "")}">#${d} ${x?.status === "done" ? "✓" : "…"}<button type="button" class="d-dep-del" data-id="${d}" title="${escapeHtml(t("ui.board.drawer.depRemove"))}">×</button></span>`; }).join("");
     const candidates = others.filter((x) => x.status !== "done" && !(k.after || []).includes(x.id) && !reaches(x.id, k.id));
     el.innerHTML = `
-      <div class="drawer-head"><i class="tdot ${k.status}"></i><b>#${k.id}</b><span class="muted">${escapeHtml(t(`ui.board.status.${k.status}`))}</span><span class="drawer-tags">${taskTags({ ...k, after: [] }, alert)}</span><button class="icon-btn small d-close" type="button" title="${escapeHtml(t("ui.board.close"))}">×</button></div>
+      <div class="drawer-head"><i class="tdot ${k.status}"></i><b>#${k.id}</b><span class="muted">${escapeHtml(t(`ui.board.status.${k.status}`))}</span><span class="drawer-tags">${taskTags({ ...k, after: [] }, alert)}</span><a class="btn small" href="/admin/approvals?${new URLSearchParams({ office: state.office, task: String(k.id) })}">${escapeHtml(t("ui.dashboard"))}</a><button class="icon-btn small d-close" type="button" title="${escapeHtml(t("ui.board.close"))}">×</button></div>
       <div class="task-meta">${escapeHtml(t("ui.board.by", { name: who(k.createdBy) }))} · ${when(k.created)} · ${escapeHtml(t("ui.board.drawer.updated", { when: when(k.updated) }))}</div>
+      ${quality ? `<div class="task-meta">${escapeHtml(quality)}</div>` : ""}
+      ${k.stage === "brief" && method?.brief?.questions?.length ? `<div class="task-note">${method.brief.questions.map(escapeHtml).join("<br>")}</div>` : ""}
       <label class="drawer-field"><span>${escapeHtml(t("ui.board.taskTitle"))}</span><input class="d-title" data-draft="d-title:${k.id}" maxlength="160" value="${escapeHtml(draft(`d-title:${k.id}`, k.title))}" /></label>
       <label class="drawer-field"><span>${escapeHtml(t("ui.board.drawer.detail"))}</span><textarea class="d-detail" data-draft="d-detail:${k.id}" rows="5" maxlength="8000" placeholder="${escapeHtml(t("ui.board.taskDetail"))}">${escapeHtml(draft(`d-detail:${k.id}`, k.detail || ""))}</textarea></label>
       <div class="drawer-save"><button class="btn small ghost d-revert" type="button">${escapeHtml(t("ui.board.cancel"))}</button><button class="btn small primary d-save" type="button">${escapeHtml(t("ui.board.save"))}</button></div>
@@ -603,11 +616,13 @@ const boardUI = (() => {
     if (!title) return;
     if (await call("POST", `${API()}/ideas`, { title, text: $("newIdeaText").value })) { $("newIdeaTitle").value = ""; $("newIdeaText").value = ""; }
   };
+  $("newTaskOwner").onchange = renderTaskSkills;
   $("newTaskForm").onsubmit = async (ev) => {
     ev.preventDefault();
     const title = $("newTaskTitle").value.trim(), owner = $("newTaskOwner").value;
     if (!title || !owner) return;
-    if (await call("POST", `${API()}/tasks`, { title, detail: $("newTaskDetail").value, owner, review: $("newTaskReview").checked })) { $("newTaskTitle").value = ""; $("newTaskDetail").value = ""; }
+    const skill = $("newTaskSkill").value;
+    if (await call("POST", `${API()}/tasks`, { title, detail: $("newTaskDetail").value, owner, review: $("newTaskReview").checked, ...(skill ? { skill } : {}) })) { $("newTaskTitle").value = ""; $("newTaskDetail").value = ""; }
   };
   $("newNoteForm").onsubmit = async (ev) => {
     ev.preventDefault();

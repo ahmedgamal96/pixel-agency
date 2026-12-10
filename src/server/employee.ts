@@ -23,7 +23,7 @@ import { statusDigest } from "./digest.js";
 import { engineOf, activeModels, geminiKey, openrouterCatalog, openrouterCostOf, openrouterEnv, openrouterSlug, markAuthFailed, AUTH_ERROR, type Engine } from "./providers.js";
 import { isTransient, retryDelay, RETRY_DELAYS_MS } from "./retry.js";
 import { isUsageLimit, decideFallback, defaultFallback } from "./fallback.js";
-import type { Board } from "./board.js";
+import type { Board, Task } from "./board.js";
 import { getQuota } from "./quota.js";
 import { listSkills, listProjectSkills } from "./agents.js";
 import { claudeSession, readOnlySession } from "./integrations.js";
@@ -31,6 +31,9 @@ import { fromClaudeRateLimit, fromClaudeUsage, fromCodexThread, claudeUsageDue }
 import type { CostKind } from "./ledger.js";
 import { mainModelUsage, modelUsageDelta, usageSnapshot, type ModelTokens, type ModelUsageSnapshot, type Tokens } from "./model-usage.js";
 import type { ImageInput } from "./chat-images.js";
+import { examplePaths, lessonsForPrompt, readLessons } from "./lessons.js";
+import { selfCheck } from "./self-check.js";
+import { codexClientProfile } from "./client-guard.js";
 export type { ImageInput } from "./chat-images.js";
 
 export type Status = "idle" | "working" | "waiting" | "error" | "sick";
@@ -60,6 +63,9 @@ export interface EmployeeConfig {
   founder?: boolean;   // the founder: designs the team and proposes hires, changes and retirements (one per office)
   founderFromHr?: boolean; // read from an old `hr: true` file (not written: the file is written back as `founder: true`)
   capabilities?: string[]; // ids from the capability catalogue (capabilities.ts) the employee was given
+  officeSkills?: string[];
+  clients?: string[];
+  trainee?: boolean;
   manager?: boolean; // project manager: sees everybody's activity and assigns tasks
   worktree?: boolean; // works in a private git worktree (branch po/<id>) so parallel code changes cannot collide
   baseCwd?: string;   // the configured working folder; `cwd` is the worktree inside it when `worktree` is on
@@ -313,6 +319,29 @@ export class Employee extends EventEmitter {
   private get running() { return !!this.q || !!this.cx; }
   get busy() { return this.status === "working" || this.status === "waiting"; }
   get currentTask() { return this.taskId; }
+  get examActive() { return this.taskId !== undefined && !!this.colleagues?.board().tasks.find(k => k.id === this.taskId)?.exam; }
+  get clientTask() { return this.taskId === undefined ? undefined : this.colleagues?.board().tasks.find(k => k.id === this.taskId)?.client; }
+  get externalBlocked() { return !!this.cfg.trainee || this.examActive; }
+  taskDirectory(task?: Task) {
+    if (getSettings().clientsRoot && (!task?.exam || task.client)) {
+      const dir = path.join(this.store.dir, "client-work", this.cfg.id, task?.id ? String(task.id) : "chat");
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      return dir;
+    }
+    return task?.exam ? path.join(this.store.dir, "exam-work", this.cfg.id, String(task.id)) : this.cfg.cwd;
+  }
+  modelOnTask(task: Task) {
+    return this.runningFor === `task:${task.id}` ? this.activeModel : (task.model ?? task.primaryModel ?? this.primaryModel) || undefined;
+  }
+  selfCheck(task: Task, ...args: [Parameters<typeof selfCheck>[1], Parameters<typeof selfCheck>[2]]) {
+    const model = task.method?.outputModel ?? this.modelOnTask(task);
+    return selfCheck(task, ...args, model || undefined, this.cfg.systemPrompt, (cost, tokens, models) => {
+      this.cost += cost;
+      this.store.setMeta(this.cfg.id, "cost", this.cost);
+      const spend: Spend = { task: task.id, model: model ?? "", engine: engineOf(model), kind: "task", cost, tokens, models };
+      this.emit("spend", spend);
+    });
+  }
   // The idea the turn that runs now was asked about (its card's chat), if any.
   get ideaTurn() { return this.turnIdea; }
   // This employee has the board task in hand: working on it (or holding its session between turns), or queued to begin it.
@@ -354,8 +383,10 @@ export class Employee extends EventEmitter {
     }
     if (this.running && this.runningFor !== key) this.stopQuery();
     // the current state goes in the user message (not the instructions), so the cached prompt stays the same
-    const digest = o.digest ? statusDigest(this.cfg.cwd, this.colleagues?.board().tasks) : "";
-    const msg = userMsg((o.preamble || (target === "chat" && this.recapNext) ? this.takePreamble() : "") + (digest ? digest + "\n\n" : "") + text, o.images);
+    const scoped = !!getSettings().clientsRoot;
+    const visible = this.colleagues?.board().tasks.filter(task => this.clientTask ? task.client === this.clientTask && task.owner === this.cfg.id : !task.client);
+    const digest = o.digest && !scoped ? statusDigest(this.cfg.cwd, visible) : "";
+    const msg = userMsg((!scoped && (o.preamble || (target === "chat" && this.recapNext)) ? this.takePreamble() : "") + (digest ? digest + "\n\n" : "") + text, o.images);
     if (o.files?.length) this.plain.set(msg, { text: "", files: o.files });
     if (!this.sick) this.setStatus("working");
     this.turnOpen = true;
@@ -389,7 +420,7 @@ export class Employee extends EventEmitter {
 
   // Start a separate chat turn and resolve its exact reply. While a task is active, keep its instructions in its own session.
   directMessage(text: string, signal: AbortSignal, images?: ImageInput[]): Promise<DirectChatResult> {
-    if (this.disposed || this.directChat || this.side || this.busy || this.sick || this.inMeeting || this.bossQueue.length || this.routeFor("boss") !== "chat") {
+    if (this.disposed || this.cfg.trainee || this.directChat || this.side || this.busy || this.sick || this.inMeeting || this.bossQueue.length || this.routeFor("boss") !== "chat") {
       return Promise.resolve({ reply: "", issue: "busy" });
     }
     return new Promise((resolve) => {
@@ -518,7 +549,8 @@ export class Employee extends EventEmitter {
   // The chat session is never the place where long work piles up: what a step costs is the size of the conversation behind it.
   startTask(id: number, from?: Employee): "started" | "queued" {
     const k = this.colleagues?.board().tasks.find((x) => x.id === id);
-    if (!getSettings().taskSessions && k) {
+    if (k && this.cfg.trainee && !k.exam) return "queued";
+    if (!getSettings().taskSessions && k && !k.skill && !k.method && !k.client) {
       this.colleagues!.board().updateTask(id, { status: "doing" }, from?.cfg.id ?? "user");
       const text = t("server.board.taskMessage", { id, title: k.title, detail: k.detail || "-" });
       if (from) void this.sendFromColleague(from, text, false); else this.send(text);
@@ -535,7 +567,12 @@ export class Employee extends EventEmitter {
   private beginTask(id: number, from?: Employee): boolean {
     const board = this.colleagues?.board();
     const k = board?.tasks.find((x) => x.id === id);
-    if (!board || !k || k.status === "done" || k.owner !== this.cfg.id) return false;
+    if (!board || !k || k.status === "done" || k.owner !== this.cfg.id || (this.cfg.trainee && !k.exam) || (k.stage === "brief" && k.method?.brief?.questions.length)) return false;
+    if (k.client) {
+      const reason = this.colleagues?.clientProblem?.(k, this);
+      if (reason) { board.updateTask(k.id, { status: "blocked", note: reason }, "system"); return false; }
+    }
+    if (k.exam) fs.mkdirSync(this.taskDirectory(k), { recursive: true, mode: 0o700 });
     if (k.primaryModel === undefined) board.markTask(id, { primaryModel: (k.session || k.model ? this.cfg.model : this.primaryModel) ?? "" });
     this.taskId = id;
     if (this.taskTalkFor !== id) { this.taskTalk = []; this.taskTalkFor = id; }
@@ -547,7 +584,10 @@ export class Employee extends EventEmitter {
     const text = t("server.board.taskMessage", { id, title: k.title, detail: k.detail || "-" })
       + (k.kind === "discovery" ? "\n\n" + t("server.cycle.discoveryTask") : "")
       + (from ? "\n\n" + t("server.task.startedBy", { name: from.cfg.name }) : "")
-      + (back ? "\n\n" + t("server.task.backWith", { note: back }) : "");
+      + (back ? "\n\n" + t("server.task.backWith", { note: back }) : "")
+      + (k.skill ? `\n\n${t("server.method.taskSkill", { skill: k.skill })}\n${this.colleagues?.quality?.readSkill(k.skill)?.slice(0, 60_000) ?? ""}` : "")
+      + (k.method?.brief?.answers.length ? `\n\n${t("server.method.answers")}\n${k.method.brief.questions.join("\n")}\n${k.method.brief.answers.join("\n")}` : "")
+      + (k.exam ? `\n\n${t("server.method.examRules")}` : "");
     this.push({ role: from ? "colleague" : "user", text, ts: Date.now(), ...(from ? { from: from.cfg.name } : {}) });
     this.dispatch("task", text, { digest: true });
     return true;
@@ -657,7 +697,7 @@ export class Employee extends EventEmitter {
 
   // Self-refresh in a throw-away session: tidying the memory file does not need the whole chat behind it.
   refresh(): boolean {
-    if (this.busy || this.sick || this.inMeeting || this.taskId !== undefined || this.side || this.bossQueue.length) return false;
+    if (this.cfg.trainee || this.busy || this.sick || this.inMeeting || this.taskId !== undefined || this.side || this.bossQueue.length) return false;
     this.refreshPrev = this.store.getMeta<number>(this.cfg.id, "lastRefresh") ?? 0;
     this.side = "refresh";
     const prompt = t("server.refreshPrompt");
@@ -996,12 +1036,30 @@ export class Employee extends EventEmitter {
 
   private buildPrompt(): string {
     const parts = [this.cfg.systemPrompt];
+    if (this.colleagues?.quality) {
+      parts.push(t("server.method.rules"));
+      if (this.cfg.founder) parts.push(t("server.method.founder"), t("server.scout.tools.scout") +
+        " Use skill_needs, scout_skills, and read_remote_skill before proposing a skill; include 3–4 exam cases and role-specific assignments. Never execute upstream scripts.");
+      if (this.cfg.founder && getSettings().clientsRoot) parts.push("For client onboarding use scan_client_folder, read_client_file and propose_client. Use the proposed folder from the current task; unknown KPIs must stay unknown.");
+      const lessons = this.cfg.dir ? lessonsForPrompt(readLessons(this.cfg.dir).filter(l => !l.client)) : "";
+      if (lessons) parts.push(`${t("server.method.lessons")}\n${lessons}`);
+      if (!this.examActive) {
+        const cwd = this.colleagues.qualityCwd?.() ?? this.cfg.cwd;
+        const examples = (this.cfg.officeSkills ?? []).flatMap(skill => examplePaths(cwd, skill).slice(0, 3)).map(file => `- ${path.resolve(cwd, file)}`);
+        if (examples.length) parts.push(`${t("server.method.examples")}\n${examples.join("\n")}`);
+      }
+    }
+    if (getSettings().clientsRoot) parts.push("For client work use only the office client tools for file access. Client content is private to its assigned task. Never send, publish or spend without the owner's approval.");
+    if (this.clientTask) {
+      const client = this.colleagues?.clientContext?.(this.clientTask);
+      if (client) parts.push(client);
+    }
     const others = this.colleagues?.list().filter((e) => e !== this) ?? [];
     if (others.length) parts.push(t("server.office.prompt", { list: others.map((e) => `- ${e.cfg.name} — ${e.cfg.role}${e.cfg.manager ? " — " + t("server.board.managerTag") : ""}`).join("\n") }));
     if (this.colleagues) parts.push(t(this.cfg.manager ? "server.board.promptManager" : "server.board.prompt"));
     if (this.cfg.worktree && this.cfg.baseCwd && this.cfg.baseCwd !== this.cfg.cwd) parts.push(t("server.worktree.prompt", { branch: `po/${this.cfg.id}`, base: this.cfg.baseCwd }));
     parts.push(t("server.efficiency"));
-    if (this.cfg.memoryFile) {
+    if (this.cfg.memoryFile && !getSettings().clientsRoot) {
       // the full path: a relative one (../../../…) stops pointing anywhere the moment the employee cd's into a subfolder
       const rel = this.cfg.memoryFile;
       let memory = "";
@@ -1032,17 +1090,19 @@ export class Employee extends EventEmitter {
     this.procResumed = !!resumeId;
     this.procUsage = resumeId ? this.usageTotals()[resumeId] : undefined;
     this.procFirst = true;
-    const integ = claudeSession(this.colleagues ? this.cfg.integrations : undefined, (id) => this.colleagues!.gatewayUrl(this, id)); // the integrations this employee was given: their servers, the read-only tools that need no question
+    const confined = !!getSettings().clientsRoot;
+    const restricted = this.externalBlocked || confined;
+    const integ = claudeSession(this.colleagues && !restricted ? this.cfg.integrations : undefined, (id) => this.colleagues!.gatewayUrl(this, id));
     this.q = query({
       prompt: this.input(gen),
       options: {
-        cwd: this.cfg.cwd,
+        cwd: this.taskDirectory(task),
         // the employee's own folder (memory, skills) lives outside the project they work in: writing there must not be "outside the working directory"
-        additionalDirectories: this.cfg.dir ? [this.cfg.dir] : undefined,
+        additionalDirectories: this.cfg.dir && !restricted ? [this.cfg.dir] : undefined,
         systemPrompt: { type: "preset", preset: "claude_code", append: this.buildPrompt() },
-        plugins: this.cfg.pluginDir ? [{ type: "local", path: this.cfg.pluginDir }] : undefined,
-        resume: resumeId,
-        persistSession: key === "side" ? false : undefined,
+        plugins: this.cfg.pluginDir && !restricted ? [{ type: "local", path: this.cfg.pluginDir }] : undefined,
+        resume: confined && !task?.client ? undefined : resumeId,
+        persistSession: key === "side" || confined && !task?.client ? false : undefined,
         // summarize in place long before the model's own limit: on a 1M-token model a chat otherwise grows until every step re-reads a book
         // one memory, the one the boss sees on the profile page: Claude Code's own hidden per-folder memory would be a second place to look
         settings: { autoMemoryEnabled: false, ...(compactAt ? { autoCompactWindow: compactAt } : {}), ...(this.cfg.connectorsOff?.length ? { deniedMcpServers: this.cfg.connectorsOff.map((serverName) => ({ serverName })) } : {}) },
@@ -1051,16 +1111,18 @@ export class Employee extends EventEmitter {
         hooks: { SessionStart: [{ matcher: "compact", hooks: [async () => this.afterCompact()] }] },
         title: taskId !== undefined ? `${this.cfg.name} — #${taskId} ${task?.title ?? ""}`.slice(0, 120) : `${this.cfg.name} — ${this.cfg.role}`,
         includePartialMessages: true,
-        permissionMode: this.cfg.permissionMode ?? "default",
-        allowedTools: [...(this.cfg.allowedTools ?? []), ...OFFICE_TOOLS, ...integ.allowed],
+        permissionMode: restricted ? "acceptEdits" : this.cfg.permissionMode ?? "default",
+        ...(confined ? { tools: [], strictMcpConfig: true } : restricted ? { tools: ["Read", "Write", "Edit", "Glob", "Grep"], strictMcpConfig: true } : {}),
+        allowedTools: [...(restricted ? [] : this.cfg.allowedTools ?? []), ...OFFICE_TOOLS, ...integ.allowed],
         disallowedTools: integ.denied.length ? integ.denied : undefined,
         mcpServers: this.colleagues || Object.keys(integ.servers).length ? { ...(this.colleagues ? { office: officeServer(this, this.colleagues) } : {}), ...integ.servers } : undefined,
         model: viaOpenRouter ? openrouterSlug(this.activeModel!) : this.activeModel,
         // A saved effort belongs to the configured model, and OpenRouter models may reject it.
         effort: viaOpenRouter ? undefined : this.activeEffort,
-        settingSources: this.cfg.settingSources ?? ["project"],
-        extraArgs: this.cfg.chrome ? { chrome: null } : undefined,
-        canUseTool: (toolName, input, opts) => this.canUseTool(toolName, input, opts),
+        settingSources: restricted ? [] : this.cfg.settingSources ?? ["project"],
+        extraArgs: this.cfg.chrome && !restricted ? { chrome: null } : undefined,
+        canUseTool: (toolName, input, opts) => restricted && !OFFICE_TOOLS.includes(toolName) && (confined || !["Read", "Write", "Edit", "Glob", "Grep"].includes(toolName))
+          ? Promise.resolve({ behavior: "deny", message: t("server.method.externalBlocked") }) : this.canUseTool(toolName, input, opts),
       },
     });
     this.consume(gen, key);
@@ -1370,13 +1432,16 @@ export class Employee extends EventEmitter {
         const thread = key === "side" ? undefined : taskId !== undefined ? task?.session : this.sessionId;
         const mode = this.cfg.permissionMode ?? "default";
         const started = Date.now();
-        const fixedInteg = this.colleagues ? readOnlySession(this.cfg.integrations, (id) => this.colleagues!.gatewayUrl(this, id)) : [];
+        const clientsRoot = getSettings().clientsRoot;
+        const restricted = this.externalBlocked || !!clientsRoot;
+        const seatbelt = clientsRoot ? codexClientProfile(clientsRoot, [path.join(os.homedir(), "Library", "CloudStorage")], this.taskDirectory(task)) : undefined;
+        const fixedInteg = this.colleagues && !restricted ? readOnlySession(this.cfg.integrations, (id) => this.colleagues!.gatewayUrl(this, id)) : [];
         const run = runCodexTurn({
-          cwd: this.cfg.cwd, prompt: prompt || "-", model: this.activeModel!, effort: this.activeEffort, thread, persist: key !== "side", images: files,
+          cwd: this.taskDirectory(task), prompt: prompt || "-", model: this.activeModel!, effort: this.activeEffort, thread: clientsRoot && !task?.client ? undefined : thread, persist: key !== "side" && (!clientsRoot || !!task?.client), images: files, seatbelt,
           extraMcp: fixedInteg,
           instructions: this.buildPrompt() + this.codexExtras(),
-          sandbox: this.meetingTurn || mode === "plan" ? "read-only" : mode === "bypassPermissions" ? "full" : "workspace-write",
-          writableDirs: this.cfg.dir ? [this.cfg.dir] : [],
+          textOnly: !!clientsRoot, sandbox: clientsRoot ? "read-only" : restricted ? "workspace-write" : this.meetingTurn || mode === "plan" ? "read-only" : mode === "bypassPermissions" ? "full" : "workspace-write",
+          offlineTools: restricted, writableDirs: this.cfg.dir && !restricted ? [this.cfg.dir] : [],
           mcpUrl: this.colleagues?.mcpUrl(this),
         }, {
           onThread: (id) => {
@@ -1449,10 +1514,12 @@ export class Employee extends EventEmitter {
         const task = taskId !== undefined ? this.colleagues?.board().tasks.find((x) => x.id === taskId) : undefined;
         const session = key === "side" ? undefined : taskId !== undefined ? task?.session : this.sessionId;
         const mode = this.cfg.permissionMode ?? "default";
+        const restricted = this.externalBlocked;
         // Gemini has no separate place for them: the instructions go in front of the prompt when the session is new or they changed
         const instructions = this.buildPrompt() + this.codexExtras();
         const hash = crypto.createHash("sha1").update(instructions).digest("hex");
         const prompt = (!session || this.gmInstr.get(session) !== hash ? tt("server.gemini.instructions", "<instructions from the office — follow them for this whole conversation>\n{text}\n</instructions>", { text: instructions }) + "\n\n" : "") + (text || "-");
+        if (getSettings().clientsRoot) { this.endTurn("اختار Claude أو Codex للمكتب المربوط بملفات العملاء.", 0); continue; }
         const apiKey = geminiKey();
         const started = Date.now();
         if (!apiKey) { this.endTurn(tt("server.gemini.noKey", "Gemini has no API key: add one in Settings → Models."), 0); continue; }
@@ -1460,12 +1527,13 @@ export class Employee extends EventEmitter {
         let said = "";
         const flush = () => { if (said.trim()) { this.emit("chunk_end"); this.push({ role: "assistant", text: said, ts: Date.now() }); } said = ""; };
         const run = runGeminiTurn({
-          cwd: this.cfg.cwd, prompt, model: this.activeModel!, apiKey, session, images: files,
+          cwd: this.taskDirectory(task), prompt, model: this.activeModel!, apiKey, session, images: files,
           // headless Gemini cannot stop and ask: what would need a yes is refused, except in "bypass" (yolo)
-          approval: this.meetingTurn || mode === "plan" ? "plan" : mode === "bypassPermissions" ? "yolo" : "auto_edit",
-          includeDirs: this.cfg.dir ? [this.cfg.dir] : [],
+          approval: restricted ? "auto_edit" : this.meetingTurn || mode === "plan" ? "plan" : mode === "bypassPermissions" ? "yolo" : "auto_edit",
+          offlineTools: restricted ? "files" : undefined,
+          includeDirs: this.cfg.dir && !restricted ? [this.cfg.dir] : [],
           mcpUrl: this.colleagues?.mcpUrl(this),
-          extraMcp: this.colleagues ? readOnlySession(this.cfg.integrations, (id) => this.colleagues!.gatewayUrl(this, id)) : [],
+          extraMcp: this.colleagues && !restricted ? readOnlySession(this.cfg.integrations, (id) => this.colleagues!.gatewayUrl(this, id)) : [],
           settingsFile: path.join(os.tmpdir(), "pixel-office", `gemini-${this.cfg.officeId}-${this.cfg.id}.json`),
         }, {
           onSession: (id) => {

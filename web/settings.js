@@ -84,6 +84,7 @@ const settingsUI = (() => {
 
   // ---------- This office ----------
   function renderOffice() {
+    $("setRenderStyle").value = office.renderStyle;
     const o = cur();
     $("setOfficeName").textContent = o ? t("ui.settings.officeOf", { name: o.info.name || t("ui.offices.default") }) : "";
     modeCtl.render();
@@ -318,6 +319,17 @@ const settingsUI = (() => {
     loadModelSelection();
   });
   $("setShutdown").onclick = () => askShutdown();
+
+  $("setRenderStyle").onchange = async (event) => {
+    const select = event.currentTarget, id = state.office;
+    select.disabled = true;
+    try {
+      const result = await api("PUT", officeApi("/render-style"), { style: select.value });
+      if (id === state.office) applyRenderStyle(result.style);
+      toast(t("ui.settings.saved"));
+    } catch (error) { toast(error.message); }
+    finally { select.value = office.renderStyle; select.disabled = false; }
+  };
 
   // ---------- wiring ----------
   $("btnSettings").onclick = () => show();

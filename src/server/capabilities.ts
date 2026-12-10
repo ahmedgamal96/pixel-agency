@@ -8,6 +8,7 @@ export interface Capability { id: string; title: string; description: string; ex
 export const HR_CAPABILITY = "org.hr";
 export const hasHrCapability = (cfg: Pick<EmployeeConfig, "capabilities">) => cfg.capabilities?.includes(HR_CAPABILITY) === true;
 export const canStaffOffice = (cfg: Pick<EmployeeConfig, "founder" | "capabilities">) => cfg.founder === true || hasHrCapability(cfg);
+export const canManageQuality = (cfg: Pick<EmployeeConfig, "founder">) => cfg.founder === true;
 
 export function listCapabilities(ctx: { integrations: Array<{ id: string; name: string; connected: boolean; writes: boolean }>; extra?: Capability[] }): Capability[] {
   return [

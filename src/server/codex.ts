@@ -62,6 +62,9 @@ export interface CodexTurn {
   mcpUrl?: string;
   extraMcp?: Array<{ id: string; url: string; tools: string[] }>; // integrations (through the office gateway, which holds the credentials): only their read-only tools
   persist?: boolean;             // false = throw-away session
+  offlineTools?: boolean;
+  textOnly?: boolean;
+  seatbelt?: string;
 }
 
 export interface CodexHandlers {
@@ -85,10 +88,12 @@ export function runCodexTurn(turn: CodexTurn, h: CodexHandlers): { done: Promise
   else if (!turn.thread) args.push("-s", turn.sandbox);
   else args.push("-c", `sandbox_mode=${toml(turn.sandbox)}`);
   // `resume` takes no -s / --add-dir, so everything about the sandbox goes through config keys that both forms accept
-  if (turn.sandbox === "workspace-write") args.push("-c", "sandbox_workspace_write.network_access=true", "-c", `sandbox_workspace_write.writable_roots=${toml(turn.writableDirs ?? [])}`);
+  if (turn.sandbox === "workspace-write") args.push("-c", `sandbox_workspace_write.network_access=${!turn.offlineTools}`, "-c", `sandbox_workspace_write.writable_roots=${toml(turn.writableDirs ?? [])}`);
+  if (turn.offlineTools) args.push("-c", 'web_search="disabled"');
+  if (turn.textOnly) args.push("-c", "features.shell_tool=false");
   if (turn.effort) args.push("-c", `model_reasoning_effort=${toml(turn.effort)}`);
   args.push("-c", `developer_instructions=${toml(turn.instructions)}`, "-c", `project_doc_fallback_filenames=${toml(["CLAUDE.md"])}`);
-  if (turn.mcpUrl) args.push("-c", `mcp_servers.office.url=${toml(turn.mcpUrl)}`, "-c", `mcp_servers.office.default_tools_approval_mode="approve"`);
+  if (turn.mcpUrl) args.push("-c", `mcp_servers.office.url=${toml(turn.mcpUrl)}`, "-c", `mcp_servers.office.default_tools_approval_mode="approve"`, "-c", "mcp_servers.office.tool_timeout_sec=180");
   // integrations: Codex cannot stop and ask, so it gets only the tools the server itself marks read-only
   for (const m of turn.extraMcp ?? []) args.push("-c", `mcp_servers.${m.id}.url=${toml(m.url)}`, "-c", `mcp_servers.${m.id}.enabled_tools=${toml(m.tools)}`, "-c", `mcp_servers.${m.id}.default_tools_approval_mode="approve"`);
   for (const im of turn.images ?? []) args.push("-i", im);
@@ -99,7 +104,7 @@ export function runCodexTurn(turn: CodexTurn, h: CodexHandlers): { done: Promise
   const done = new Promise<CodexResult>((resolve) => {
     const res: CodexResult = { ok: false, inputTokens: 0, outputTokens: 0, cachedTokens: 0, calls: 1 };
     let buf = "", err = "";
-    try { child = spawn("codex", args, { cwd: turn.cwd, stdio: ["pipe", "pipe", "pipe"], env: process.env }); }
+    try { child = spawn(turn.seatbelt ? "/usr/bin/sandbox-exec" : "codex", turn.seatbelt ? ["-p", turn.seatbelt, "codex", ...args] : args, { cwd: turn.cwd, stdio: ["pipe", "pipe", "pipe"], env: process.env }); }
     catch (e) { resolve({ ...res, error: (e as Error).message }); return; }
     child.on("error", (e) => resolve({ ...res, error: (e as NodeJS.ErrnoException).code === "ENOENT" ? "codex is not installed (npm i -g @openai/codex, then codex login)" : e.message }));
     child.stdin?.end(turn.prompt);

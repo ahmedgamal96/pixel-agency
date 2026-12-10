@@ -187,8 +187,10 @@
 
     function render() {
       const e = { look, color: look.top };
-      preview.querySelector(".ce-big").src = portraitOf(e, 6, true, "down", "stand");
-      for (const img of preview.querySelectorAll(".ce-mini img")) img.src = portraitOf(e, 3, true, img.dataset.dir || "down", img.dataset.anim || "stand");
+      const render = (typeof office !== "undefined" ? office.renderStyle : window.PO?.offices?.find(o => o.id === (new URLSearchParams(location.search).get("office") || window.PO.defaultOffice))?.renderStyle ?? "smooth") === "smooth"
+        ? window.POSmooth?.portrait ?? portraitOf : portraitOf;
+      preview.querySelector(".ce-big").src = render(e, 6, true, "down", "stand");
+      for (const img of preview.querySelectorAll(".ce-mini img")) img.src = render(e, 3, true, img.dataset.dir || "down", img.dataset.anim || "stand");
       for (const t of tabsEl.querySelectorAll(".ce-tab[data-group]")) t.classList.toggle("on", t.dataset.group === group);
       for (const r of opts_.querySelectorAll(".ce-row")) {
         const key = r.dataset.key;

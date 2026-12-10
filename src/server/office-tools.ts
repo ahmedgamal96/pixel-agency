@@ -1,9 +1,13 @@
-import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
+import { createSdkMcpServer, tool, type SdkMcpToolDefinition } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import type { Employee } from "./employee.js";
 import { TASK_STATUSES, type Board, type Task } from "./board.js";
 import { slug } from "./agents.js";
 import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import type { ClientOffice } from "./clients.js";
+import { checkClientPath, readClientBytes } from "./client-guard.js";
 import { writeFileAtomicSync } from "./fsutil.js";
 import { t } from "./runtime.js";
 import type { Proposal, teamStats } from "./org.js";
@@ -11,10 +15,23 @@ import { canStaffOffice, type Capability } from "./capabilities.js";
 import type { Action } from "./approvals.js";
 import { lastCustomerId, windowOpen, type Thread } from "./inbox.js";
 import type { InsightsReport } from "./meta.js";
+import type { QualityOffice } from "./quality-office.js";
+import type { SkillScout, Need } from "./skill-scout.js";
+import type { ExamCase } from "./exams.js";
+import { canManageQuality } from "./capabilities.js";
 
 export interface Colleagues {
   list(): Employee[];
   board(): Board;
+  quality?: QualityOffice;
+  clients?: ClientOffice;
+  clientContext?(id: string): string;
+  clientProblem?(task: Task, employee: Employee): string | undefined;
+  qualityCwd?(): string;
+  scout?: SkillScout;
+  skillNeeds?(): Need[];
+  proposeImport?(by: Employee, input: { source: string; path: string; sha: string; adapted: string; assign: string[]; exam?: Array<Omit<ExamCase, "skill">>; reason: string }): Promise<Proposed>;
+  proposeUpdate?(by: Employee, input: { name: string; sha: string; adapted: string; reason: string }): Promise<Proposed>;
   // Hands a task to its owner: "waiting" = prerequisites still open (it starts by itself once they are done), "queued" = the owner is busy.
   launch(task: Task, from: Employee): "started" | "queued" | "waiting";
   // Why a discovery task / a move without the boss is not allowed right now (round limit, budget), or undefined when it is.
@@ -43,7 +60,7 @@ export interface RequestIn { capability: string; kind: string; summary: string; 
 
 export type Proposed = { ok: true; ids: number[]; group?: number } | { ok: false; error: string };
 
-export const OFFICE_TOOLS = ["remember", "propose_idea", "list_ideas", "promote_idea", "review_idea", "edit_idea", "list_colleagues", "message_colleague", "raise_hand", "share_note", "read_notes", "edit_note", "delete_note", "list_tasks", "update_task", "assign_task", "start_task", "colleague_activity", "read_goal", "list_capabilities", "team_stats", "propose_team", "propose_hire", "propose_change", "propose_retire", "propose_manager", "list_proposals", "request_approval", "list_my_requests", "meta_publish", "meta_threads", "meta_reply", "meta_insights"].map((n) => `mcp__office__${n}`);
+export const OFFICE_TOOLS = ["remember", "propose_idea", "list_ideas", "promote_idea", "review_idea", "edit_idea", "list_colleagues", "message_colleague", "raise_hand", "share_note", "read_notes", "edit_note", "delete_note", "list_tasks", "update_task", "assign_task", "start_task", "colleague_activity", "read_goal", "list_capabilities", "team_stats", "propose_team", "propose_hire", "propose_change", "propose_retire", "propose_manager", "list_proposals", "request_approval", "list_my_requests", "meta_publish", "meta_threads", "meta_reply", "meta_insights", "task_brief", "task_plan", "task_output", "task_self_check", "list_office_skills", "read_office_skill", "propose_skill", "propose_exam", "propose_retraining", "quality_stats", "list_lessons", "skill_needs", "scout_skills", "read_remote_skill", "propose_skill_import", "propose_skill_source", "propose_skill_update", "list_clients", "scan_client_folder", "read_client_file", "save_client_delivery", "propose_client", "propose_client_prefs"].map((n) => `mcp__office__${n}`);
 
 const text = (s: string, isError = false) => ({ content: [{ type: "text" as const, text: s }], ...(isError ? { isError: true } : {}) });
 
@@ -59,7 +76,9 @@ export function officeServer(self: Employee, colleagues: Colleagues) {
 }
 
 // The office tools of one employee. Served in-process to Claude, and over HTTP (mcp-http.ts) to engines that are separate programs.
-export function officeToolDefs(self: Employee, colleagues: Colleagues) {
+const clientToolsAllowed = new Set(["list_clients", "scan_client_folder", "read_client_file", "save_client_delivery", "task_brief", "task_plan", "task_output", "task_self_check", "update_task", "list_tasks", "read_office_skill", "list_office_skills", "request_approval", "list_my_requests"]);
+
+export function officeToolDefs(self: Employee, colleagues: Colleagues): SdkMcpToolDefinition<any>[] {
   const others = () => colleagues.list().filter((e) => e !== self);
   const find = (to: string) => {
     const key = slug(to);
@@ -87,10 +106,10 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
     model: z.string().optional(), fallback_model: z.string().optional(),
     permission_mode: z.enum(["default", "plan", "acceptEdits"]).optional(),
     capabilities: z.array(z.string()).optional().describe(t("server.org.capsDesc")),
-    schedules: z.array(scheduleSchema).optional(),
+    schedules: z.array(scheduleSchema).optional(), skills: z.array(z.string()).max(30).optional(),
   };
-  type HireIn = { name: string; role: string; department: string; prompt: string; model?: string; fallback_model?: string; permission_mode?: string; capabilities?: string[]; schedules?: unknown[] };
-  const hireOf = (h: HireIn) => ({ name: h.name, role: h.role, department: h.department, prompt: h.prompt, model: h.model, fallbackModel: h.fallback_model, permissionMode: h.permission_mode, capabilities: h.capabilities, schedules: h.schedules });
+  type HireIn = { name: string; role: string; department: string; prompt: string; model?: string; fallback_model?: string; permission_mode?: string; capabilities?: string[]; schedules?: unknown[]; skills?: string[] };
+  const hireOf = (h: HireIn) => ({ name: h.name, role: h.role, department: h.department, prompt: h.prompt, model: h.model, fallbackModel: h.fallback_model, permissionMode: h.permission_mode, capabilities: h.capabilities, schedules: h.schedules, skills: h.skills });
   const requested = (r: ReturnType<Colleagues["request"]>) => (r.ok ? text(t("server.actions.requested", { id: r.id })) : text(r.error, true));
   const actionLine = (a: Action) => `#${a.id} [${a.status}] ${a.kind} — ${a.summary.replace(/\s+/g, " ").slice(0, 160)}${a.note ? ` — ${t("server.actions.noteTag")}: ${a.note}` : ""}${a.result ? ` → ${a.result.text}${a.result.links.length ? ` ${a.result.links.join(" ")}` : ""}` : ""}${a.error ? ` → ${a.error}` : ""}`;
   const testTools = process.env.PIXEL_OFFICE_TEST_HANDLERS === "1" ? [
@@ -98,6 +117,143 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
       requested(colleagues.request(self, { capability: "test", kind: "test.echo", summary: `echo ${s}`, preview: { text: s, images: [] }, payload: { text: s } }))),
   ] : [];
   const holds = (c: string) => !!self.cfg.capabilities?.includes(c);
+  const externalBlocked = () => text(t("server.method.externalBlocked"), true);
+  const quality = colleagues.quality;
+  const json = (obj: unknown) => text(JSON.stringify(obj));
+  const method = async (fn: () => unknown) => {
+    try { return json(await fn()); } catch (err) { return text((err as Error).message, true); }
+  };
+  const clientOffice = colleagues.clients;
+  const clientRoot = (folder?: string) => {
+    if (!clientOffice || self.examActive) throw Error("ملفات العملاء مش متاحة في الجلسة دي.");
+    if (self.clientTask) {
+      if (!self.cfg.clients?.includes(self.clientTask) || folder) throw Error("مسموح بمجلد العميل الحالي بس.");
+      return clientOffice.base(self.clientTask);
+    }
+    // Onboarding access belongs to the founder during a dedicated discovery task.
+    const task = board().tasks.find(k => k.id === self.currentTask && k.createdBy === "client-discovery");
+    if (!self.cfg.founder || !folder || !task || task.title !== `عميل جديد: ${folder} — اعمل ملفه`) throw Error("الملف متاح أثناء مهمة العميل أو مهمة تجهيز مجلده.");
+    return clientOffice.folder(folder);
+  };
+  const convertPdf = (data: Buffer) => new Promise<string>((resolve, reject) => {
+    const proc = spawn("pdftotext", ["-f", "1", "-l", "12", "-", "-"], { stdio: ["pipe", "pipe", "ignore"] });
+    let received = "";
+    const timer = setTimeout(() => { proc.kill("SIGKILL"); reject(Error("استخراج نص الـPDF خَد وقت أطول.")); }, 8000);
+    proc.stdin.on("error", () => {});
+    proc.stdout.on("data", chunk => { received += chunk.toString(); if (received.length > 240_000) proc.kill(); });
+    proc.on("error", () => { clearTimeout(timer); reject(Error("PDF text extraction needs pdftotext")); });
+    proc.on("close", code => { clearTimeout(timer); if (code === 0) resolve(received.slice(0, 60_000)); else reject(Error("تعذّر استخراج نص PDF")); });
+    proc.stdin.end(data);
+  });
+  const clientTools = clientOffice ? [
+    tool("list_clients", "List the clients assigned to you, or the onboarding list if you are the founder.", {}, async () =>
+      self.examActive ? externalBlocked() : json(clientOffice.list().filter(c => self.clientTask ? c.id === self.clientTask : self.cfg.founder || self.cfg.clients?.includes(c.id)))),
+    tool("scan_client_folder", "List files in the current client folder. The founder can pass the folder named in the onboarding task.", {
+      folder: z.string().optional(), depth: z.number().int().min(1).max(2).optional(),
+    }, async ({ folder, depth }) => method(() => {
+      const base = clientRoot(folder);
+      const list: { path: string; bytes: number; modified: number }[] = [];
+      function visit(dir: string, prefix: string, left: number) {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (list.length >= 200 || entry.name.startsWith(".")) continue;
+          const rel = prefix + entry.name;
+          let file: string;
+          try { file = checkClientPath(base, rel); } catch { continue; }
+          const info = fs.lstatSync(file);
+          list.push({ path: rel + (entry.isDirectory() ? "/" : ""), bytes: info.size, modified: info.mtimeMs });
+          if (entry.isDirectory() && left > 1) visit(file, rel + "/", left - 1);
+        }
+      }
+      visit(base, "", depth ?? 2);
+      return list;
+    })),
+    tool("read_client_file", "Read a text, PDF or image file in the current client folder.", {
+      folder: z.string().optional(), path: z.string().max(600),
+    }, async ({ folder, path: file }) => {
+      try {
+        const bytes = await readClientBytes(clientRoot(folder), file);
+        const ext = path.extname(file).toLowerCase();
+        const types: Record<string, string> = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".gif": "image/gif" };
+        if (types[ext]) return { content: [{ type: "image" as const, mimeType: types[ext], data: bytes.toString("base64") }] };
+        if (ext === ".pdf") return text(await convertPdf(bytes));
+        const utf = bytes.toString("utf8");
+        if (utf.includes("\0") || utf.includes("\ufffd")) return text("الملف مش نص أو PDF أو صورة مدعومة.", true);
+        return text(utf.slice(0, 60_000));
+      } catch (error) {
+        const detail = (error as Error).message;
+        if (self.clientTask && self.currentTask !== undefined && detail.startsWith("ملف مش متاح أوفلاين")) {
+          board().updateTask(self.currentTask, { status: "blocked", note: detail }, "system");
+        }
+        return text(detail, true);
+      }
+    }),
+    tool("save_client_delivery", "Save a new deliverable via the current client's delivery map. Use content for UTF-8 text or base64 for an output file.", {
+      name: z.string().max(180), kind: z.enum(["designs", "reports", "copy", "other"]), content: z.string().max(8_000_000), encoding: z.enum(["text", "base64"]).optional(),
+    }, async ({ name, kind, content, encoding }) => method(() => {
+      if (!self.clientTask || self.currentTask === undefined) throw Error("ابدأ مهمة عميل الأول.");
+      if (encoding === "base64" && !/^[A-Za-z0-9+/]*={0,2}$/.test(content)) throw Error("Invalid base64");
+      return quality?.deliver(self, self.currentTask, kind, name, Buffer.from(content, encoding === "base64" ? "base64" : "utf8"));
+    })),
+    tool("propose_client", "Propose onboarding the folder in your founder onboarding task. Use relative paths in the client map.", {
+      folder: z.string(), name: z.string(), kind: z.enum(["client", "leads"]), services: z.array(z.string()), kpis: z.array(z.string()),
+      accounts: z.array(z.string()), map: z.record(z.string(), z.unknown()), summary: z.string(), reason: z.string(),
+      team: z.union([z.array(z.object({ employee: z.string(), role: z.string() })), z.object({ hire: z.array(z.record(z.string(), z.unknown())) })]),
+    }, async ({ reason, ...client }) => {
+      if (!self.cfg.founder || self.externalBlocked || self.clientTask) return notFounder();
+      try { clientRoot(client.folder); }
+      catch (err) { return text((err as Error).message, true); }
+      return proposed(colleagues.propose(self, { kind: "client", reason, client }));
+    }),
+    tool("propose_client_prefs", "Propose a standing preference for owner approval.", { id: z.string(), text: z.string().max(4000), reason: z.string() },
+      async ({ id, text: preference, reason }) => !self.cfg.founder || self.externalBlocked || self.clientTask ? notFounder() :
+        proposed(colleagues.propose(self, { kind: "client_prefs", reason, clientPrefs: { id, text: preference } }))),
+  ] : [];
+  const scout = colleagues.scout;
+  const scoutOnly = async (fn: () => unknown) => !canManageQuality(self.cfg) ? notFounder() : self.externalBlocked ? externalBlocked() : method(fn);
+  const examDraft = z.object({ id: z.string(), title: z.string(), brief: z.string(), required: z.array(z.string()) });
+  const scoutTools = scout ? [
+    tool("skill_needs", t("server.scout.tools.needs"), {}, async () => scoutOnly(() => colleagues.skillNeeds?.() ?? [])),
+    tool("scout_skills", t("server.scout.tools.scout"), { query: z.string().max(500).optional() }, async ({ query }) =>
+      scoutOnly(async () => {
+        const needs = colleagues.skillNeeds?.() ?? [];
+        if (query?.trim()) needs.unshift({ text: query.trim(), weight: 5, from: "ahmed" });
+        return scout.scan(needs);
+      })),
+    tool("read_remote_skill", t("server.scout.tools.read"), { source: z.string().max(140), path: z.string().max(299), sha: z.string().length(40).optional() }, async ({ source, path, sha }) =>
+      scoutOnly(async () => {
+        const pinned = scout.picked(source, path, sha);
+        if (!pinned) throw Error(t("server.scout.unavailable"));
+        const checked = await scout.read(pinned);
+        return { source: pinned.source, repo: pinned.repo, sha: pinned.sha, path: pinned.path, license: pinned.license,
+          skillMd: checked.files.get("SKILL.md")!.toString("utf8").slice(0, 120_000), files: pinned.files, flags: checked.flags, scripts: checked.scripts };
+      })),
+    tool("propose_skill_import", t("server.scout.tools.import"), {
+      source: z.string().max(140), path: z.string().max(299), sha: z.string().length(40),
+      adapted: z.string().max(60_000), assign: z.array(z.string()).max(30), exam: z.array(examDraft).min(1).max(12).optional(), reason: z.string().max(2000),
+    }, async (input) => !canManageQuality(self.cfg) ? notFounder() : self.externalBlocked ? externalBlocked() :
+      proposed(await colleagues.proposeImport!(self, input))),
+    tool("propose_skill_source", t("server.scout.tools.source"), {
+      repo: z.string().max(140), path: z.string().max(299).optional(), note: z.string().max(500).optional(), reason: z.string().max(2000),
+    }, async ({ reason, ...skillSource }) => !canManageQuality(self.cfg) ? notFounder() : self.externalBlocked ? externalBlocked() :
+      proposed(colleagues.propose(self, { kind: "skill_source", reason, skillSource }))),
+    tool("propose_skill_update", t("server.scout.tools.update"), {
+      name: z.string().max(64), sha: z.string().length(40), adapted: z.string().max(60_000), reason: z.string().max(2000),
+    }, async (input) => !canManageQuality(self.cfg) ? notFounder() : self.externalBlocked ? externalBlocked() :
+      proposed(await colleagues.proposeUpdate!(self, input))),
+  ] : [];
+  const qualityTools = quality ? [
+    tool("task_brief", t("server.method.tools.brief"), { task: z.number().int(), understood: z.string().max(4000), questions: z.array(z.string().max(500)).max(10) }, async ({ task, understood, questions }) => method(() => quality.brief(self, task, understood, questions))),
+    tool("task_plan", t("server.method.tools.plan"), { task: z.number().int(), steps: z.array(z.string().max(500)).min(1).max(20) }, async ({ task, steps }) => method(() => quality.plan(self, task, steps))),
+    tool("task_output", t("server.method.tools.output"), { task: z.number().int(), path: z.string().max(1000) }, async ({ task, path }) => method(() => quality.output(self, task, path))),
+    tool("task_self_check", t("server.method.tools.check"), { task: z.number().int() }, async ({ task }) => method(() => quality.check(self, task))),
+    tool("list_office_skills", t("server.method.tools.list"), {}, async () => self.examActive ? externalBlocked() : json(quality.catalogue())),
+    tool("read_office_skill", t("server.method.tools.read"), { name: z.string() }, async ({ name }) => self.examActive ? externalBlocked() : text(quality.readSkill(name) ?? t("server.method.badSkill"))),
+    tool("propose_skill", t("server.method.tools.skill"), { name: z.string(), content: z.string().max(60_000), reason: z.string(), absorbs: z.array(z.object({ employee: z.string(), ts: z.number().int() })).max(100).optional() }, async ({ name, content, reason, absorbs }) => !canManageQuality(self.cfg) ? notFounder() : self.examActive ? externalBlocked() : proposed(colleagues.propose(self, { kind: "skill", reason, skill: { name, content, absorbs } }))),
+    tool("propose_exam", t("server.method.tools.exam"), { skill: z.string(), reason: z.string(), cases: z.array(z.object({ id: z.string(), title: z.string(), brief: z.string(), required: z.array(z.string()) })).min(1).max(12) }, async ({ skill, reason, cases }) => !canManageQuality(self.cfg) ? notFounder() : self.examActive ? externalBlocked() : proposed(colleagues.propose(self, { kind: "exam", reason, exam: { skill, cases } }))),
+    tool("propose_retraining", t("server.method.tools.retrain"), { employee: z.string(), skill: z.string(), reason: z.string() }, async ({ employee, skill, reason }) => !canManageQuality(self.cfg) ? notFounder() : self.examActive ? externalBlocked() : proposed(colleagues.propose(self, { kind: "retrain", reason, target: who(employee), retrain: { skill } }))),
+    tool("quality_stats", t("server.method.tools.stats"), { days: z.number().int().min(1).max(90).optional() }, async ({ days }) => !canStaffOffice(self.cfg) ? notStaffing() : self.examActive ? externalBlocked() : json(quality.stats(days ?? 7))),
+    tool("list_lessons", t("server.method.tools.lessons"), { skill: z.string().optional() }, async ({ skill }) => !canManageQuality(self.cfg) ? notFounder() : self.examActive ? externalBlocked() : json(quality.listLessons(skill))),
+  ] : [];
   // "YYYY-MM-DD HH:MM" in the Mac's local time → ms; undefined for no time; NaN for a bad one
   const localTime = (v?: string) => {
     if (!v?.trim()) return undefined;
@@ -132,6 +288,7 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
     })] : []),
     ...(holds("meta.inbox") ? [
       tool("meta_threads", t("server.meta.threadsDesc"), { status: z.enum(["open", "answered", "closed", "all"]).optional() }, async ({ status }) => {
+        if (self.externalBlocked) return externalBlocked();
         const now = Date.now();
         const list = colleagues.inbox().filter((x) => (status === "all" ? true : status ? x.status === status : x.status !== "closed")).sort((a, b) => b.updated - a.updated).slice(0, 30);
         if (!list.length) return text(t("server.meta.noThreads"));
@@ -142,6 +299,7 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
         }).join("\n\n"));
       }),
       tool("meta_reply", t("server.meta.replyDesc"), { thread: z.string().describe(t("server.meta.threadDesc")), text: z.string() }, async ({ thread, text: reply }) => {
+        if (self.externalBlocked) return externalBlocked();
         const th = colleagues.inbox().find((x) => x.id === thread.trim());
         if (!th) return text(t("server.meta.noThread", { thread }), true);
         if (!reply.trim()) return text(t("server.meta.empty"), true);
@@ -153,15 +311,19 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
       }),
     ] : []),
     ...(holds("meta.insights") ? [tool("meta_insights", t("server.meta.insightsDesc"), { days: z.number().optional().describe(t("server.meta.daysDesc")) }, async ({ days }) => {
+      if (self.externalBlocked) return externalBlocked();
       let r: InsightsReport;
       try { r = await colleagues.insights(Math.min(30, Math.max(1, Math.round(days ?? 7)))); } catch (err) { return text((err as Error).message, true); }
       const lines = r.posts.map((p) => `${p.date} [${p.platforms.join("+")}] "${p.caption}" — reach ${p.reach}, engagement ${p.engagement}, rate ${p.rate}%`);
       return text([t("server.meta.insightsHead", { days: r.days }), ...(lines.length ? lines : [t("server.meta.noPosts")]), t("server.meta.followers", { facebook: r.followers.facebook, instagram: r.followers.instagram ?? "-" })].join("\n"));
     })] : []),
   ];
-  return [
+  const definitions = [
       ...testTools,
       ...metaTools,
+      ...qualityTools,
+    ...scoutTools,
+    ...clientTools,
       // ---- the approval gate (everyone) ----
       tool("request_approval", t("server.actions.requestDesc"), {
         summary: z.string().describe(t("server.actions.summaryDesc")), details: z.string().describe(t("server.actions.detailsDesc")),
@@ -199,7 +361,7 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
         change: z.object({
           role: z.string().optional(), department: z.string().optional(), prompt: z.string().optional().describe(t("server.org.promptDesc")),
           model: z.string().optional(), fallback_model: z.string().optional(),
-          capabilities: z.array(z.string()).optional().describe(t("server.org.capsDesc")), schedules: z.array(scheduleSchema).optional(),
+          capabilities: z.array(z.string()).optional().describe(t("server.org.capsDesc")), schedules: z.array(scheduleSchema).optional(), skills: z.array(z.string()).max(30).optional(),
         }),
       }, async ({ employee, reason, change }) => {
         if (!canStaffOffice(self.cfg)) return notStaffing();
@@ -396,7 +558,7 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
         status: z.enum(TASK_STATUSES as [string, ...string[]]).optional(),
         include_done: z.boolean().optional(),
       }, async ({ owner, status, include_done }) => {
-        let tasks = board().tasks;
+        let tasks = board().tasks.filter(k => self.clientTask ? k.client === self.clientTask && k.owner === self.cfg.id : !k.client);
         if (owner) { const e = owner.trim().toLowerCase() === "me" ? self : find(owner) ?? (slug(owner) === self.cfg.id || slug(owner) === slug(self.cfg.name) ? self : undefined); tasks = e ? tasks.filter((k) => k.owner === e.cfg.id) : []; }
         if (status) tasks = tasks.filter((k) => k.status === status);
         else if (!include_done) tasks = tasks.filter((k) => k.status !== "done");
@@ -408,11 +570,16 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
         note: z.string().optional().describe(t("server.board.updateNoteDesc")),
       }, async ({ id, status, note }) => {
         const k = board().tasks.find((x) => x.id === id);
-        if (!k) return text(t("server.board.noSuchTask", { id }), true);
+        if (!k || (k.client && (k.client !== self.clientTask || self.currentTask !== id))) return text(t("server.board.noSuchTask", { id }), true);
+        if ((self.examActive || k.exam) && (self.currentTask !== id || k.owner !== self.cfg.id)) return externalBlocked();
         if (k.owner !== self.cfg.id && !self.cfg.manager) return text(t("server.board.notYours", { id }), true);
+        if ((k.skill || k.method) && k.owner !== self.cfg.id && (status === "done" || status === "review")) return text(t("server.method.ownTask"), true);
         // a task that needs review is closed by the boss or the project manager, not by its owner
         const gated = status === "done" && k.review && !(self.cfg.manager && k.owner !== self.cfg.id);
-        const next = (gated ? "review" : status) as Task["status"] | undefined;
+        const next = (k.exam && status === "review" ? "done" : gated ? "review" : status) as Task["status"] | undefined;
+        if (next === "done" || next === "review") {
+          try { quality?.finish(k); } catch (err) { return text((err as Error).message, true); }
+        }
         board().updateTask(id, { status: next, note }, self.cfg.id);
         // the moment of closing is when what was noticed on the way is still fresh: ask for it here, at no extra turn
         const closing = status === "done" && k.owner === self.cfg.id && k.kind !== "discovery" ? "\n" + t("server.ideas.closingNudge") : "";
@@ -426,12 +593,16 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
         needs_review: z.boolean().optional().describe(t("server.board.needsReviewDesc")),
         after: z.array(z.number()).optional().describe(t("server.board.afterDesc")),
         discovery: z.boolean().optional().describe(t("server.cycle.discoveryDesc")),
-      }, async ({ to, title, detail, start_now, needs_review, after, discovery }) => {
+        skill: z.string().optional(), client: z.string().optional(),
+      }, async ({ to, title, detail, start_now, needs_review, after, discovery, skill, client }) => {
+        if (self.examActive) return externalBlocked();
         if (!self.cfg.manager) return notManager();
         if (discovery) { const no = colleagues.discoveryBlock(); if (no) return text(no, true); }
         const target = find(to) ?? (slug(to) === self.cfg.id || slug(to) === slug(self.cfg.name) ? self : undefined);
         if (!target) return text(t("server.office.notFound", { name: to, list: others().map((e) => e.cfg.name).join(", ") }), true);
-        const k = board().addTask(target.cfg.id, title, detail, self.cfg.id, !!needs_review && !discovery, after ?? [], discovery ? "discovery" : undefined);
+        if (skill && !quality?.validSkill(target, skill)) return text(t("server.method.badSkill"), true);
+        if (client && (![self, target].every(person => person.cfg.clients?.includes(client)) || clientOffice?.get(client)?.status !== "active")) return text("الموظفين لازم يكونوا ضمن فريق العميل النشط.", true);
+        const k = board().addTask(target.cfg.id, title, detail, self.cfg.id, !!needs_review && !discovery, after ?? [], discovery ? "discovery" : undefined, { skill }, client);
         if (discovery) colleagues.countDiscovery();
         self.note(t("server.board.assignedNote", { id: k.id, name: target.cfg.name, title: k.title }));
         if (!start_now || target === self) return text(t("server.board.assigned", { id: k.id, name: target.cfg.name }));
@@ -439,12 +610,13 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
       }),
       // Nobody starts a task on their own: the owner gets it only when the manager (or the boss) says go.
       tool("start_task", t("server.board.startDesc"), { ids: z.array(z.number()).describe(t("server.board.startIdsDesc")) }, async ({ ids }) => {
+        if (self.examActive) return externalBlocked();
         if (!self.cfg.manager) return notManager();
         const out: string[] = [];
         for (const id of ids) {
           const k = board().tasks.find((x) => x.id === id);
           const target = k && colleagues.list().find((e) => e.cfg.id === k.owner);
-          if (!k) { out.push(t("server.board.noSuchTask", { id })); continue; }
+          if (!k || k.client && !self.cfg.clients?.includes(k.client)) { out.push(t("server.board.noSuchTask", { id })); continue; }
           if (!target || target === self || k.status === "done") { out.push(t("server.board.noOwner", { id })); continue; }
           self.note(t("server.board.startedNote", { id, name: target.cfg.name, title: k.title }));
           out.push(started(k, target));
@@ -478,6 +650,7 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
           wait_for_reply: z.boolean().optional().describe(t("server.office.waitDesc")),
         },
         async ({ to, message, wait_for_reply }) => {
+          if (self.examActive) return externalBlocked();
           const target = find(to);
           if (!target) return text(t("server.office.notFound", { name: to, list: others().map((e) => e.cfg.name).join(", ") }), true);
           self.note(t("server.forwarded", { name: target.cfg.name, text: message }));
@@ -488,4 +661,19 @@ export function officeToolDefs(self: Employee, colleagues: Colleagues) {
         },
       ),
   ];
+  return definitions.map(def => ({
+    ...def,
+    handler: (input: Record<string, unknown>, extra: unknown) => {
+      const client = self.clientTask;
+      const onboarding = self.currentTask !== undefined && board().tasks.some(k => k.id === self.currentTask && k.createdBy === "client-discovery");
+      if (onboarding && !["list_clients", "scan_client_folder", "read_client_file", "propose_client", "update_task"].includes(def.name)) {
+        return Promise.resolve(text("الأداة خارج نطاق تجهيز عميل.", true));
+      }
+      if (client && !clientToolsAllowed.has(def.name)) return Promise.resolve(text("الأداة خارج نطاق مهمة العميل.", true));
+      if (clientOffice && ["colleague_activity", "read_notes"].includes(def.name) && colleagues.list().some(e => e.cfg.clients?.length)) {
+        return Promise.resolve(text("السجل مش متاح عبر أداة الموظف في مكتب العملاء.", true));
+      }
+      return def.handler(input as never, extra as never);
+    },
+  }));
 }

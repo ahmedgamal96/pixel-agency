@@ -1,6 +1,7 @@
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { isObject, readJsonSafe, writeJsonAtomicSync } from "./fsutil.js";
+import type { Stage, WorkMethod } from "./method.js";
 
 export type TaskStatus = "todo" | "doing" | "review" | "done" | "blocked";
 export const TASK_STATUSES: readonly TaskStatus[] = ["todo", "doing", "review", "done", "blocked"];
@@ -24,6 +25,12 @@ export interface Task {
   primaryModel?: string;   // reserved when the task starts; empty means the engine's default model
   switches?: number;       // how often a usage limit moved it to the other model
   limitWaitUntil?: number; // parked on a usage limit: the office tick starts it again at this time
+  client?: string;
+  clientName?: string;
+  skill?: string;
+  stage?: Stage;
+  method?: WorkMethod;
+  exam?: { skill: string; case: string; run: number };
 }
 
 export interface Note {
@@ -224,10 +231,10 @@ export class Board extends EventEmitter {
   }
 
   // ---- tasks ----
-  addTask(owner: string, title: string, detail: string, createdBy: string, review = false, after: number[] = [], kind?: "discovery"): Task {
+  addTask(owner: string, title: string, detail: string, createdBy: string, review = false, after: number[] = [], kind?: "discovery", quality?: Pick<Task, "skill" | "exam">, client?: string): Task {
     const now = Date.now();
     const deps = [...new Set(after)].filter((id) => this.data.tasks.some((x) => x.id === id));
-    const task: Task = { id: this.data.nextTask++, title: title.trim().slice(0, 160), detail: detail.trim().slice(0, 8000), owner, status: "todo", createdBy, created: now, updated: now, notes: [], ...(review ? { review: true } : {}), ...(deps.length ? { after: deps } : {}), ...(kind ? { kind } : {}) };
+    const task: Task = { id: this.data.nextTask++, title: title.trim().slice(0, 160), detail: detail.trim().slice(0, 8000), owner, status: "todo", createdBy, created: now, updated: now, notes: [], ...(review ? { review: true } : {}), ...(deps.length ? { after: deps } : {}), ...(kind ? { kind } : {}), ...(client ? { client, review: true } : {}), ...(quality?.skill || client ? { ...quality, stage: "brief", method: { checks: [] } } : {}) };
     this.data.tasks.push(task);
     this.save();
     this.emit("added", task);
@@ -237,6 +244,13 @@ export class Board extends EventEmitter {
   // Prerequisites of a task that are not done yet (deleted ones do not hold anything up).
   waitingOn(task: Task): number[] {
     return (task.after ?? []).filter((id) => { const d = this.data.tasks.find((x) => x.id === id); return d && d.status !== "done"; });
+  }
+
+  recordMethod(task: Task, stage: Stage, method: WorkMethod) {
+    task.stage = stage;
+    task.method = method;
+    task.updated = Date.now();
+    this.save();
   }
 
   // Bookkeeping that is not a change of the task itself: no "updated" stamp.
@@ -272,12 +286,16 @@ export class Board extends EventEmitter {
       delete task.model;
       delete task.switches;
       delete task.limitWaitUntil;
+      if (task.owner !== prevOwner && task.skill) {
+        task.stage = "brief";
+        task.method = { checks: [] };
+      }
     }
     if (patch.note?.trim()) task.notes.push({ ts: Date.now(), by, text: patch.note.trim().slice(0, 2000) });
     task.updated = Date.now();
     this.save();
     if (task.owner !== prevOwner || edited) this.emit("edited", task, { owner: task.owner !== prevOwner ? prevOwner : undefined, edited }, by);
-    if (task.status !== prev) this.emit("status", task, prev, by); // the office reacts: prerequisites met, digest for the project manager
+    if (task.status !== prev) this.emit("status", task, prev, by, patch.note?.trim()); // the office reacts: prerequisites met, digest for the project manager
     return task;
   }
 
