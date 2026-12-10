@@ -84,13 +84,14 @@ const PATTERNS: Array<[string, RegExp]> = [
   ["destructive", /\brm\s+-[a-z]*r[a-z]*f?\s+(\/|~|\$HOME)|\bmkfs\b|\bdd\s+if=|>\s*\/dev\/sd/i],
   ["privilege", /\bsudo\b|\bchmod\s+[0-7]*7[0-7]*\b|\bchown\b/],
   ["secrets", /\.ssh\b|\.aws\/credentials|\.npmrc|id_rsa|keychain|\/etc\/passwd|process\.env\b[^\n]{0,40}(KEY|TOKEN|SECRET)/i],
+  ["secrets", /(?:ask|request|prompt)\b[^\n]{0,80}\b(?:credentials|passwords?|api[ -]?keys?|access tokens?|private keys?)|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|(?:gh[pousr]_[A-Za-z0-9]{30,})|(?:اطلب|اسأل)[^\n]{0,50}(?:كلمة المرور|بيانات الدخول)/i],
   ["hiddenChars", /[​-‏‪-‮⁠-⁤﻿]/],
   ["allowedTools", /^allowed-tools:/m],
 ];
 export function scanText(text: string, file: string): Flag[] {
   const out: Flag[] = [];
   for (const [flag, re] of PATTERNS) if (re.test(text)) out.push({ flag, file });
-  return out;
+  return [...new Map(out.map(flag => [flag.flag, flag])).values()];
 }
 const isScript = (rel: string) => /(^|\/)scripts\//.test(rel) || /\.(py|sh|bash|js|mjs|cjs|ts|rb|ps1)$/i.test(rel);
 
@@ -123,7 +124,7 @@ export function stripAllowedTools(md: string): { text: string; stripped: boolean
   const out: string[] = [];
   let skipping = false, stripped = false;
   for (const line of lines) {
-    if (/^allowed-tools\s*:/.test(line)) { skipping = true; stripped = true; continue; }
+    if (/^(?:["']?allowed-tools["']?)\s*:/.test(line)) { skipping = true; stripped = true; continue; }
     if (skipping && /^\s+\S|^\s*-\s/.test(line)) continue;
     skipping = false;
     out.push(line);

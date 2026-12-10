@@ -5,6 +5,8 @@ export type ActionStatus = "pending" | "approved" | "rejected" | "sent_back" | "
 
 export interface Action {
   id: number; by: string; capability: string; kind: string; summary: string;
+  task?: number;
+  client?: string; clientName?: string;
   preview: { text: string; images: string[] };
   payload: unknown;
   account?: string;     // Page and Instagram account selected when the Meta request was created

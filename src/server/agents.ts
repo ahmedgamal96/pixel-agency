@@ -129,6 +129,9 @@ export function loadEmployee(dir: string, index: number, office: OfficeDef): Emp
     founder: meta.founder === "true" || meta.hr === "true" || undefined, // hr: the Phase 2 name of the founder
     founderFromHr: meta.founder !== "true" && meta.hr === "true" || undefined,
     capabilities: meta.capabilities ? meta.capabilities.split(",").map((x) => x.trim()).filter(Boolean) : undefined,
+    clients: meta.clients?.split(",").map(x => x.trim()).filter(Boolean),
+    officeSkills: meta.officeSkills?.split(",").map(x => x.trim()).filter(Boolean),
+    trainee: meta.trainee === "true" || undefined,
     worktree, baseCwd,
     connectorsOff: meta.connectorsOff ? meta.connectorsOff.split(",").map((x) => x.trim()).filter(Boolean) : undefined,
     integrations: meta.integrations ? meta.integrations.split(",").map((x) => x.trim()).filter(Boolean) : undefined,
@@ -175,6 +178,9 @@ export function writeAgentFile(cfg: EmployeeConfig) {
   if (cfg.department) lines.push(`department: ${cfg.department}`);
   if (cfg.founder) lines.push(`founder: true`);
   if (cfg.capabilities?.length) lines.push(`capabilities: ${cfg.capabilities.join(", ")}`);
+  if (cfg.clients?.length) lines.push(`clients: ${cfg.clients.join(", ")}`);
+  if (cfg.officeSkills?.length) lines.push(`officeSkills: ${cfg.officeSkills.join(", ")}`);
+  if (cfg.trainee) lines.push("trainee: true");
   if (cfg.worktree) lines.push(`worktree: true`);
   if (cfg.allowedTools?.length) lines.push(`tools: ${cfg.allowedTools.join(", ")}`);
   if (cfg.connectorsOff?.length) lines.push(`connectorsOff: ${cfg.connectorsOff.join(", ")}`);

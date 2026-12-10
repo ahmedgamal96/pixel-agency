@@ -30,6 +30,7 @@ export interface GeminiTurn {
   mcpUrl?: string;
   extraMcp?: Array<{ id: string; url: string; tools: string[] }>; // integrations (through the office gateway): only their read-only tools
   settingsFile: string;           // where this employee's system settings file is written
+  offlineTools?: "files" | "none";
 }
 
 export interface GeminiHandlers {
@@ -48,8 +49,9 @@ export function runGeminiTurn(turn: GeminiTurn, h: GeminiHandlers): { done: Prom
   const settings = {
     security: { auth: { selectedType: "gemini-api-key" } },
     context: { fileName: ["GEMINI.md", "CLAUDE.md"] },
+    ...(turn.offlineTools ? { tools: { core: turn.offlineTools === "files" ? ["read_file", "write_file", "replace", "list_directory", "glob", "grep_search"] : [] }, mcp: { allowed: turn.mcpUrl ? ["office"] : ["pixel-office-none"] } } : {}),
     ...(turn.mcpUrl || turn.extraMcp?.length ? { mcpServers: {
-      ...(turn.mcpUrl ? { office: { httpUrl: turn.mcpUrl, trust: true } } : {}),
+      ...(turn.mcpUrl ? { office: { httpUrl: turn.mcpUrl, trust: true, timeout: 180_000 } } : {}),
       ...Object.fromEntries((turn.extraMcp ?? []).map((m) => [m.id, { httpUrl: m.url, includeTools: m.tools, trust: true }])),
     } } : {}),
   };
@@ -57,6 +59,7 @@ export function runGeminiTurn(turn: GeminiTurn, h: GeminiHandlers): { done: Prom
   fs.writeFileSync(turn.settingsFile, JSON.stringify(settings, null, 2), { mode: 0o600 });
 
   const args = ["-p", "", "-o", "stream-json", "-m", turn.model, "--approval-mode", turn.approval];
+  if (turn.offlineTools) args.push("--allowed-mcp-server-names", turn.mcpUrl ? "office" : "pixel-office-none");
   if (turn.session) args.push("--resume", turn.session);
   for (const d of turn.includeDirs ?? []) args.push("--include-directories", d);
   // the prompt comes on stdin (-p "" only switches to headless mode): no length or quoting limits

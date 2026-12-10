@@ -1,0 +1,41 @@
+.smooth-office {
+  --bg: var(--c-bg);
+  --bg-2: var(--c-surface);
+  --card: var(--c-surface);
+  --line: var(--c-border);
+  --text: var(--c-text);
+  --muted: var(--c-text-muted);
+  --accent: var(--c-accent-text);
+  font-family: var(--f-family);
+}
+.smooth-office .btn.primary { background: var(--c-accent); color: var(--c-surface); border-color: var(--c-accent); }
+[data-theme="dark"] .smooth-office .btn.primary { color: var(--c-bg); }
+.smooth-office .topbar { gap: clamp(5px, 1.1vw, 14px); }
+.smooth-office .topbar .tools { margin-inline-start: auto; margin-left: 0; }
+.smooth-office .topbar .brand-name, .smooth-office .roster, .smooth-office .btn { font-family: var(--f-family); }
+.smooth-office #office, .office-preview-body #office {
+  image-rendering: auto;
+  border-radius: var(--r-card);
+  box-shadow: 0 0 0 1px var(--c-border);
+}
+.smooth-labels .label { color: transparent; text-shadow: none; pointer-events: auto; cursor: default; }
+.smooth-labels .label small { color: transparent; }
+.smooth-labels .room-label {
+  color: var(--c-text-soft);
+  background: var(--c-surface);
+  border-radius: var(--r-chip);
+  font-family: var(--f-family);
+  font-weight: var(--weight-medium);
+  padding: 2px 8px;
+  font-size: var(--f-xs);
+  letter-spacing: 0;
+}
+.smooth-labels.compact .room-label { font-size: 9px; display: block; }
+.office-preview-body { margin: 0; display: block; background: var(--c-office-bg); }
+.office-preview-body .stage { position: fixed; inset: 0; padding: 0; display: grid; place-items: center; }
+.office-preview-body #office { box-shadow: none; border-radius: 0; pointer-events: none; }
+.office-preview-body .labels { pointer-events: none; }
+.office-preview-body .smooth-labels .label { pointer-events: none; }
+@media (max-width: 820px) {
+  .smooth-office .topbar { overflow-x: auto; }
+}

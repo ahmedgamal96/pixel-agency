@@ -58,7 +58,14 @@ process.stdin.resume(); process.stdin.on("end", () => {
     if (urls[id]) return urls[id];
     const k = await (await req("POST")("/board/tasks", { owner: id, title: `warm up ${id}` })).json();
     await req("POST")(`/board/tasks/${k.id}/start`);
-    for (let i = 0; i < 50; i++) { const f = path.join(work[id], "mcp.url"); if (fs.existsSync(f)) return (urls[id] = fs.readFileSync(f, "utf8")); await sleep(100); }
+    for (let i = 0; i < 50; i++) { const f = path.join(work[id], "mcp.url");
+      if (fs.existsSync(f)) return (urls[id] = fs.readFileSync(f, "utf8"));
+      const confined = path.join(home, "data", "client-work", id);
+      for (const dir of fs.existsSync(confined) ? fs.readdirSync(confined) : []) {
+        const candidate = path.join(confined, dir, "mcp.url");
+        if (fs.existsSync(candidate)) return (urls[id] = fs.readFileSync(candidate, "utf8"));
+      }
+      await sleep(100); }
     throw new Error("no office-tools address\n" + log);
   };
   let rpc = 0;

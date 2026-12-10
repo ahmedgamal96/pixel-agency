@@ -10,6 +10,7 @@ import { officeClient, telegramClient, type OfficeClient, type TelegramClient } 
 import type { Proposal } from "../server/org.js";
 import type { Capability } from "../server/capabilities.js";
 import { type Button, type Member, ALREADY_CLOSED, APPROVED, REJECTED, actionCard, actionOutcome, eveningReport, morningReport, parseCallback, problemCard, proposalCard, reviewCard, statusReport, taskDetail, taskLine, teamCard } from "./format.js";
+import { actionEdited, actionEditUsage, briefCard, briefReplyPrompt, briefResumed, examCard, examDecisionText, examNotePrompt, examStarted, examUsage, qualityHelp, regressionReport, weeklyQuality, type ProposalCard } from "./format.js";
 import type { Action } from "../server/approvals.js";
 import { UNCONFIRMED_DELIVERY } from "../server/approvals.js";
 import { readJsonSafe, writeJsonAtomicSync } from "../server/fsutil.js";
@@ -29,9 +30,14 @@ export interface Deps {
 }
 
 export interface BotState {
+  awaitingClientNote?: number;
   awaitingNote?: number; // after "send back": the next text is the note for this task
   awaitingTeamNote?: number; // after "reject all" on a team: the next text is the note to the founder
   awaitingActionNote?: number; // after "send back" on a request: the next text is the note to the employee
+  awaitingActionRef?: string;
+  awaitingBrief?: { task: number; askedAt?: number };
+  awaitingExamNote?: string | number;
+  qualitySeen?: Set<string>;
   chatEmployee?: string; // ordinary messages go to this employee until /endchat
   actionCards?: Map<string, number>; // request ref → the message id of its card (results reply to it)
   actionPreviews?: Map<string, { photos: boolean; parts: number }>;
@@ -49,7 +55,11 @@ const HELP = [
   "/employees — الفريق وأرقام الموظفين",
   "/model — الموديلات المتاحة واختيار كل موظف",
   "/model <all|id الموظف> <model-id|auto> — غيّر الموديل أو ارجع للإعداد السابق",
+  "/clients — العملاء والشغل المفتوح",
+  "/client <الاسم> [pref <تفضيل>|pause|resume] — تفاصيل عميل",
+  "/skills [want <احتياج>] — تطوير مهارات الفريق",
   "/usage — توكنات كل موديل في المكتب النهاردة وآخر 7 أيام",
+  ...qualityHelp,
   "/chat <id الموظف> [رسالة] — افتح شات مباشر مع موظف",
   "ابعت صورة أو screenshot جوّه الشات المفتوح، ومعاها سؤالك اختياريًا",
   "/endchat — اقفل وضع الشات المباشر",
@@ -157,9 +167,32 @@ export async function handleUpdate(update: Update, deps: Deps): Promise<void> {
   if (update.message?.photo?.length || update.message?.document) return imageChat(deps, state, update.message);
   const text = String(update.message?.text ?? "").trim();
   if (!text) return;
+  if (!text.startsWith("/") && state.awaitingClientNote !== undefined) {
+    const id = state.awaitingClientNote;
+    state.awaitingClientNote = undefined;
+    try { await deps.office.rejectProposal(id, text); await deps.tg.send("اقتراح العميل رجع للمؤسّس بملاحظتك."); }
+    catch (error) { await deps.tg.send(errorText(error)); }
+    return;
+  }
+  if (!text.startsWith("/") && state.awaitingBrief) {
+    const pending = state.awaitingBrief;
+    try { await deps.office.briefAnswer(pending.task, text, pending.askedAt); }
+    catch (err) { if (/^409\b/.test((err as Error).message)) state.awaitingBrief = undefined; await deps.tg.send(errorText(err)); return; }
+    state.awaitingBrief = undefined;
+    await deps.tg.send(briefResumed(pending.task));
+    return;
+  }
+  if (!text.startsWith("/") && state.awaitingExamNote) {
+    const employee = state.awaitingExamNote;
+    try { if (typeof employee === "number") await deps.office.skillExamDecision(employee, false, text); else await deps.office.examDecision(employee, false, text); }
+    catch (err) { await deps.tg.send(errorText(err)); return; }
+    state.awaitingExamNote = undefined;
+    await deps.tg.send(examDecisionText(false));
+    return;
+  }
   if (!text.startsWith("/") && state.awaitingActionNote !== undefined) {
     const id = state.awaitingActionNote;
-    try { await deps.office.sendBackAction(id, text); }
+    try { await deps.office.sendBackAction(id, text, state.awaitingActionRef); }
     catch (err) {
       if (/^409\b/.test((err as Error).message)) { state.awaitingActionNote = undefined; await deps.tg.send(ALREADY_CLOSED); }
       else await deps.tg.send("المكتب مردّش على التعديل. ابعت نفس الرسالة تاني.");
@@ -186,10 +219,50 @@ export async function handleUpdate(update: Update, deps: Deps): Promise<void> {
     await deps.tg.send(`↩️ رجعت #${id} بالتعديل وبدأت تاني.`);
     return;
   }
-  if (text.startsWith("/")) state.awaitingNote = state.awaitingTeamNote = state.awaitingActionNote = undefined; // a command ends a pending note
+  if (text.startsWith("/")) {
+    state.awaitingNote = state.awaitingTeamNote = state.awaitingActionNote = undefined;
+    state.awaitingBrief = state.awaitingExamNote = state.awaitingClientNote = undefined;
+  }
   const [cmd, ...rest] = text.split(/\s+/);
   if (cmd === "/model") return modelCommand(deps, rest);
   if (cmd === "/usage") return usageCommand(deps);
+  if (cmd === "/skills") {
+    try {
+      if (rest[0] === "want") {
+        const need = rest.slice(1).join(" ");
+        if (!need) { await deps.tg.send("اكتب /skills want وبعده المهارة المطلوبة."); return; }
+        const result = await deps.office.wantSkill(need);
+        await deps.tg.send(`${result.added ? "اتسجل احتياج الفريق" : "الاحتياج موجود بالفعل"} · متابعة المؤسّس #${result.task}`);
+      } else {
+        const info = await deps.office.skillDevelopment();
+        await sendLines(deps.tg, [`تطوير المهارات · ${info.skills} في المكتبة`, `${info.pending.length} اقتراح مستني الموافقة`,
+          ...info.training.map(s => `متدرّب · ${s.name} · ${s.skill}`),
+          ...info.scout?.updates.map(u => `تحديث متاح · ${u.name}`) ?? [],
+          ...(info.scout?.stoppedAt ? [`آخر بحث وقف عند ${info.scout.stoppedAt}`] : []),
+          "/skills want <الاحتياج>",
+        ]);
+        if (info.pending.length) {
+          const members = await deps.office.employees();
+          for (const p of info.pending.slice(0, 10)) await sendProposal(deps, proposalCard(p, members));
+        }
+      }
+    } catch (err) { await deps.tg.send(errorText(err)); }
+    return;
+  }
+  if (cmd === "/quality") { await sendLines(deps.tg, weeklyQuality(await deps.office.quality(7), await deps.office.employees()).split("\n")); return; }
+  if (cmd === "/exam") {
+    if (rest.length !== 2) { await deps.tg.send(examUsage); return; }
+    try { const result = await deps.office.runExam(rest[0], rest[1]); await deps.tg.send(examStarted(result.tasks.length)); }
+    catch (err) { await deps.tg.send(errorText(err)); }
+    return;
+  }
+  if (cmd === "/action-edit") {
+    const args = /^\/action-edit\s+(\d+)\s+([\s\S]+)$/.exec(text);
+    if (!args) { await deps.tg.send(actionEditUsage); return; }
+    try { await deps.office.editAction(Number(args[1]), args[2]); await deps.tg.send(actionEdited); }
+    catch (err) { await deps.tg.send(errorText(err)); }
+    return;
+  }
   if (cmd === "/endchat") {
     state.chatEmployee = undefined;
     await deps.tg.send("الشات المباشر اتقفل. استخدم /chat لما تحب تكلّم موظف تاني.");
@@ -222,26 +295,69 @@ export async function handleUpdate(update: Update, deps: Deps): Promise<void> {
     await deps.tg.send([`📋 المهام (${lines.length} من ${tasks.length})`, ...lines, "", "التفاصيل والأزرار: /task <رقم المهمة>"].join("\n"));
     return;
   }
+  if (cmd === "/clients" || cmd === "/client") {
+    try {
+      const info = await deps.office.clients();
+      if (cmd === "/clients") {
+        await sendLines(deps.tg, info.configured ? ["العملاء", ...info.clients.map(c => `${c.name} · ${c.status} · ${c.open} مفتوحة · ${c.waiting} موافقة · آخر تسليم: ${c.lastDelivery?.path ?? "—"}`)] : ["مجلد Active Clients لسه مش متوصل."]);
+      } else {
+        const input = rest.join(" "), parts = /^(.+?)\s+pref\s+(.+)$/i.exec(input);
+        const status = /^(.+?)\s+(pause|resume)$/i.exec(input);
+        const wanted = (parts?.[1] ?? status?.[1] ?? input).trim();
+        const client = info.clients.find(c => c.id === wanted || c.name.toLowerCase() === wanted.toLowerCase());
+        if (!client) { await deps.tg.send("اكتب اسم العميل الموجود في /clients."); return; }
+        if (parts) { await deps.office.clientPreference(client.id, parts[2]); await deps.tg.send("تفضيل العميل اتحفظ."); }
+        else if (status) { await deps.office.clientStatus(client.id, status[2] === "pause" ? "paused" : "active"); await deps.tg.send("حالة العميل اتحدّثت."); }
+        else {
+          const detail = await deps.office.client(client.id);
+          await sendLines(deps.tg, [detail.name, detail.status, `الفريق · ${detail.team.map(e => e.name).join("، ")}`, detail.summary.slice(0, 1800), ...detail.tasks.slice(0, 10).map(t => `#${t.id} ${t.title}`)]);
+        }
+      }
+    } catch (error) { await deps.tg.send(errorText(error)); }
+    return;
+  }
   if (cmd === "/task") {
     if (rest.length === 1 && /^\d+$/.test(rest[0])) {
       const [board, employees] = await Promise.all([deps.office.board(), deps.office.employees()]);
       const task = board.tasks.find(k => k.id === Number(rest[0]));
       if (!task) { await deps.tg.send("مش لاقي المهمة دي."); return; }
+      if (task.stage === "brief" && task.status === "blocked" && task.method?.brief?.questions.length) {
+        const card = briefCard(task, employees);
+        await deps.tg.send(card.text, card.buttons);
+        return;
+      }
+      if (task.status === "review" && task.method?.output) await sendOutput(deps, task.id);
       const card = taskDetail(task, employees);
       await deps.tg.send(card.text, card.buttons);
       return;
     }
-    const [owner, ...words] = rest;
+    const clientToken = rest[0]?.startsWith("@") ? rest.shift()!.slice(1).replaceAll("_", " ") : undefined;
+    const [ownerToken, ...words] = rest;
+    const skill = words[0]?.startsWith("skill:") ? words.shift()!.slice(6) : undefined;
     const [subject, ...details] = words.join(" ").split("|");
     const title = subject.trim(), detail = details.join("|").trim();
     const employees = await deps.office.employees();
-    if (!owner || !title || !employees.some((e) => e.id === owner)) {
+    const owner = employees.find(e => e.id === ownerToken || e.name === ownerToken)?.id;
+    if (!owner || !title) {
       await deps.tg.send(`اكتبها كده: /task <id الموظف> <العنوان>\nالموظفين: ${employees.map((e) => `${e.id} (${e.name})`).join("، ")}`);
       return;
     }
-    const k = await deps.office.addTask({ owner, title, review: true, ...(detail ? { detail } : {}) });
-    const started = await deps.office.startTask(k.id);
-    await deps.tg.send(`🆕 #${k.id} «${k.title || title}» راحت لـ ${employees.find((e) => e.id === owner)!.name} و${launchLabel(started.launch)}.`);
+    try {
+      let client: string | undefined;
+      if (clientToken) {
+        const info = await deps.office.clients();
+        const selected = info.clients.find(c => c.id === clientToken || c.name.toLowerCase() === clientToken.toLowerCase() || c.folder.toLowerCase() === clientToken.toLowerCase());
+        if (!selected) { await deps.tg.send("العميل مش موجود في /clients."); return; }
+        if (!selected.team.some(e => e.id === owner)) {
+          await deps.tg.send(`الموظف مش ضمن فريق ${selected.name}. الفريق · ${selected.team.map(e => e.name).join("، ") || "—"}`);
+          return;
+        }
+        client = selected.id;
+      }
+      const k = await deps.office.addTask({ owner, title, review: true, ...(client ? { client } : {}), ...(skill ? { skill } : {}), ...(detail ? { detail } : {}) });
+      const started = await deps.office.startTask(k.id);
+      await deps.tg.send(`🆕 #${k.id} «${k.title || title}» راحت لـ ${employees.find((e) => e.id === owner)!.name} و${launchLabel(started.launch)}.`);
+    } catch (err) { await deps.tg.send(errorText(err)); }
     return;
   }
   if (cmd === "/assign") {
@@ -268,8 +384,12 @@ export async function handleUpdate(update: Update, deps: Deps): Promise<void> {
     const tasks = board.tasks.filter(k => k.status === "review");
     const lines = actions.slice(0, 10).map(a => `• إجراء #${a.id} — ${a.summary}`);
     await deps.tg.send([`مستني موافقتك: ${tasks.length} مهام، ${proposals.length} اقتراحات فريق، ${actions.length} إجراءات.`, ...lines, ...(actions.length ? ["تلاقي التفاصيل والأزرار في كروت الإجراءات."] : [])].join("\n"));
-    for (const k of tasks.slice(0, 5)) { const c = taskDetail(k, employees); await deps.tg.send(c.text, c.buttons); }
-    for (const c of newProposalCards(new Set(), proposals, employees, caps).slice(0, 8)) await deps.tg.send(c.text, c.buttons);
+    for (const k of tasks.slice(0, 5)) {
+      if (k.method?.output) await sendOutput(deps, k.id);
+      const card = taskDetail(k, employees);
+      await deps.tg.send(card.text, card.buttons);
+    }
+    for (const c of newProposalCards(new Set(), proposals, employees, caps).slice(0, 8)) await sendProposal(deps, c);
     return;
   }
   if (cmd === "/goal") {
@@ -292,7 +412,64 @@ export async function handleUpdate(update: Update, deps: Deps): Promise<void> {
 }
 
 async function onButton(cq: any, deps: Deps, state: NonNullable<Deps["state"]>) {
-  const p = parseCallback(String(cq.data ?? ""));
+  const data = String(cq.data ?? "");
+  const clientBack = /^cr:(\d+)$/.exec(data);
+  if (clientBack) {
+    const pending = (await deps.office.proposals("pending")).find(p => p.id === Number(clientBack[1]) && p.client);
+    if (!pending) { await deps.tg.answer(cq.id, ALREADY_CLOSED); return; }
+    state.awaitingClientNote = pending.id;
+    await deps.tg.answer(cq.id);
+    await deps.tg.send("ابعت ملاحظتك للمؤسّس.");
+    return;
+  }
+  const skillDocument = /^os:(\d+)$/.exec(data);
+  if (skillDocument) {
+    try { await deps.tg.sendDocument(await deps.office.skillDocument(Number(skillDocument[1]))); await deps.tg.answer(cq.id); }
+    catch (error) { await deps.tg.answer(cq.id, errorText(error).slice(0, 180)); }
+    return;
+  }
+  const skillExam = /^(eas|ers):(\d+)$/.exec(data);
+  if (skillExam) {
+    const result = Number(skillExam[2]);
+    if (skillExam[1] === "ers") {
+      state.awaitingBrief = undefined;
+      state.awaitingNote = state.awaitingTeamNote = state.awaitingActionNote = undefined;
+      state.awaitingExamNote = result;
+      await deps.tg.answer(cq.id);
+      await deps.tg.send(examNotePrompt);
+    } else {
+      try { await deps.office.skillExamDecision(result, true); await deps.tg.answer(cq.id, "تم اعتماد المهارة."); }
+      catch (error) { await deps.tg.answer(cq.id, errorText(error).slice(0, 180)); }
+    }
+    return;
+  }
+  const brief = /^qa:(\d+)(?::(\d+))?$/.exec(data);
+  if (brief) {
+    const task = (await deps.office.board()).tasks.find(k => k.id === Number(brief[1]));
+    const asking = task?.method?.brief;
+    if (task?.status !== "blocked" || task.stage !== "brief" || !asking?.questions?.length || (brief[2] && Number(brief[2]) !== asking.askedAt)) { await deps.tg.answer(cq.id, ALREADY_CLOSED); return; }
+    state.awaitingExamNote = undefined;
+    state.awaitingNote = state.awaitingTeamNote = state.awaitingActionNote = undefined;
+    state.awaitingBrief = { task: task.id, askedAt: asking.askedAt };
+    await deps.tg.answer(cq.id);
+    await deps.tg.send(briefReplyPrompt);
+    return;
+  }
+  const exam = /^(ea|er):([\w.-]{1,55})$/.exec(data);
+  if (exam) {
+    if (exam[1] === "er") {
+      state.awaitingBrief = undefined;
+      state.awaitingNote = state.awaitingTeamNote = state.awaitingActionNote = undefined;
+      state.awaitingExamNote = exam[2];
+      await deps.tg.answer(cq.id);
+      await deps.tg.send(examNotePrompt);
+      return;
+    }
+    try { await deps.office.examDecision(exam[2], true); await deps.tg.answer(cq.id, examDecisionText(true)); }
+    catch (err) { await deps.tg.answer(cq.id, errorText(err).slice(0, 180)); }
+    return;
+  }
+  const p = parseCallback(data);
   if (!p) { await deps.tg.answer(cq.id); return; }
   if (p.act === "oa" || p.act === "or") return onProposalButton(cq, p.act, p.id, deps);
   if (p.act === "ga" || p.act === "gr") return onTeamButton(cq, p.act, p.id, deps, state);
@@ -336,11 +513,12 @@ async function onActionButton(cq: any, act: "xa" | "xr" | "xs", id: number, ref:
   const msgId = Number(cq.message?.message_id);
   if (act === "xs") {
     state.awaitingActionNote = id;
+    state.awaitingActionRef = ref;
     await deps.tg.answer(cq.id);
     await deps.tg.send(`✏️ ابعت التعديل المطلوب على الطلب #${id} في رسالة.`);
     return;
   }
-  try { if (act === "xa") await deps.office.approveAction(id); else await deps.office.rejectAction(id); }
+  try { if (act === "xa") await deps.office.approveAction(id, ref); else await deps.office.rejectAction(id, undefined, ref); }
   catch (err) {
     await deps.tg.answer(cq.id, /^409\b/.test((err as Error).message) ? ALREADY_CLOSED : "المكتب مردّش على القرار. جرّب الزر تاني.");
     return;
@@ -432,9 +610,12 @@ async function onProposalButton(cq: any, act: "oa" | "or", id: number, deps: Dep
   const p = (await deps.office.proposals()).find((x) => x.id === id);
   if (!p || p.status !== "pending") { await deps.tg.answer(cq.id, ALREADY_CLOSED); return; } // Review Focus 3
   const msgId = Number(cq.message?.message_id);
-  const what = p.hire ? `${p.hire.name} (${p.hire.role})` : p.target ?? "";
+  const what = p.client?.name ?? (p.hire ? `${p.hire.name} (${p.hire.role})` : p.skill?.name ?? p.scouting?.name ?? p.skillSource?.repo ?? p.exam?.skill ?? p.target ?? "");
   try {
-    if (act === "oa") await deps.office.approveProposal(id);
+    if (act === "oa") {
+      const applied = await deps.office.approveProposal(id);
+      if (applied.result?.startsWith("failed:")) throw Error(applied.result);
+    }
     else await deps.office.rejectProposal(id);
   } catch (err) {
     await deps.tg.answer(cq.id);
@@ -447,7 +628,12 @@ async function onProposalButton(cq: any, act: "oa" | "or", id: number, deps: Dep
 
 // Cards for founder proposals the bot has not shown yet (`seen` is updated). Pending ones found on start-up are shown too:
 // they still wait for a decision. A new team of two or more first gets its team card (approve all / reject all).
-export function newProposalCards(seen: Set<number | string>, pending: Proposal[], employees: Member[], caps: Capability[] = []): Array<{ text: string; buttons: Button[] }> {
+async function sendProposal(deps: Deps, card: ProposalCard) {
+  for (const part of card.parts ?? []) await deps.tg.send(part);
+  await deps.tg.send(card.text, card.buttons);
+}
+
+export function newProposalCards(seen: Set<number | string>, pending: Proposal[], employees: Member[], caps: Capability[] = []): ProposalCard[] {
   const out: Array<{ text: string; buttons: Button[] }> = [];
   const open = pending.filter((p) => p.status === "pending");
   for (const p of open) {
@@ -470,10 +656,45 @@ export function diffBoard(prev: Map<number, string>, board: { tasks: Task[] }, e
   for (const k of board.tasks) {
     if (prev.get(k.id) === k.status) continue;
     if (state.quiet?.delete(k.id)) continue;
-    if (k.status === "review") { const c = reviewCard(k, employees.find((e) => e.id === k.owner)?.name ?? k.owner); out.push({ text: c.text, buttons: c.buttons }); }
-    else if (k.status === "blocked") out.push({ text: problemCard(k, quota) });
+    if (k.status === "review" && !k.skill && !k.method?.output) out.push(reviewCard(k, employees.find(e => e.id === k.owner)?.name ?? k.owner));
+    else if (k.status === "blocked" && !k.exam && !(k.stage === "brief" && k.method?.brief?.questions.length)) out.push({ text: problemCard(k, quota) });
   }
   return out;
+}
+
+async function sendOutput(deps: Deps, task: number) {
+  const file = await deps.office.output(task);
+  if (file) await deps.tg.sendDocument(file);
+}
+
+export async function syncQuality(deps: Deps, tasks: Task[], members: Member[]) {
+  const state = (deps.state ??= {}), sent = (state.qualitySeen ??= new Set());
+  const once = async (key: string, send: () => Promise<unknown>) => {
+    if (sent.has(key)) return;
+    await send();
+    sent.add(key);
+    deps.saveActions?.();
+  };
+  for (const task of tasks) if (task.status === "blocked" && task.stage === "brief" && task.method?.brief?.questions.length) {
+    const card = briefCard(task, members);
+    await once(`brief:${task.id}:${task.method.brief.askedAt}`, () => deps.tg.send(card.text, card.buttons));
+  }
+  for (const task of tasks) if (task.status === "review" && (task.skill || task.method?.output)) {
+    const key = `review:${task.id}:${task.method?.checks.at(-1)?.ts ?? task.updated}`;
+    if (task.method?.output) await once(`${key}:file`, () => sendOutput(deps, task.id));
+    const card = taskDetail(task, members);
+    await once(key, () => deps.tg.send(card.text, card.buttons));
+  }
+  const { results, regressions, scoped } = await deps.office.exams();
+  for (const result of results) {
+    const training = scoped?.some(s => s.employee === result.employee && s.skill === result.skill && s.minRun <= result.id);
+    const card = examCard(result, members, training);
+    for (const c of result.cases) await once(`exam:${result.id}:file:${c.task}`, () => sendOutput(deps, c.task));
+    await once(`exam:${result.id}`, () => deps.tg.send(card.text, card.buttons));
+  }
+  for (const change of regressions) if (change.lower.length) await once(`regression:${change.id}`, () => sendLines(deps.tg, regressionReport(change, members).split("\n")));
+  const now = deps.now();
+  if (now.getDay() === 6 && hhmmOf(now) >= "10:00") await once(`weekly:${dayOf(now)}`, async () => sendLines(deps.tg, weeklyQuality(await deps.office.quality(7), members).split("\n")));
 }
 
 // "9:00" → "09:00"; anything that is not a time → `fallback`.
@@ -501,11 +722,11 @@ async function main() {
   const tg = telegramClient(token, chatId);
   const scope = createHash("sha256").update(JSON.stringify([token.split(":")[0], chatId, base, officeId, approvalKey])).digest("hex");
   const file = path.join(process.env.PIXEL_OFFICE_HOME || path.join(os.homedir(), ".pixel-office"), "telegram", `${scope}.json`);
-  const previous = readJsonSafe<{ seen: string[]; cards: Array<[string, number]>; previews: Array<[string, { photos: boolean; parts: number }]> } | null>(file, () => null, {
+  const previous = readJsonSafe<{ seen: string[]; cards: Array<[string, number]>; previews: Array<[string, { photos: boolean; parts: number }]>; quality?: string[] } | null>(file, () => null, {
     label: "telegram approvals", validate: (d) => !!d && typeof d === "object" && ["seen", "cards", "previews"].every((k) => Array.isArray((d as Record<string, unknown>)[k])),
   });
-  const state: BotState = previous ? { actionsPrimed: true, actionsSeen: new Set(previous.seen), actionCards: new Map(previous.cards), actionPreviews: new Map(previous.previews) } : {};
-  const saveActions = () => writeJsonAtomicSync(file, { seen: [...state.actionsSeen ?? []], cards: [...state.actionCards ?? []], previews: [...state.actionPreviews ?? []] });
+  const state: BotState = previous ? { actionsPrimed: true, actionsSeen: new Set(previous.seen), actionCards: new Map(previous.cards), actionPreviews: new Map(previous.previews), qualitySeen: new Set(previous.quality ?? []) } : {};
+  const saveActions = () => writeJsonAtomicSync(file, { seen: [...state.actionsSeen ?? []], cards: [...state.actionCards ?? []], previews: [...state.actionPreviews ?? []], quality: [...state.qualitySeen ?? []] });
   const deps: Deps = { office, tg, chatId, approverId, now: () => new Date(), state, saveActions };
   const morning = normHHMM(process.env.REPORT_MORNING, "09:00"), evening = normHHMM(process.env.REPORT_EVENING, "21:00");
   // a report whose time already passed today is not sent on start-up (a restart must not repeat it)
@@ -524,9 +745,18 @@ async function main() {
         if (prev) for (const c of diffBoard(prev, board, employees, quota, deps.state!)) await tg.send(c.text, c.buttons);
         await syncActions(deps, await office.actions(), employees, await office.capabilities());
         const pending = await office.proposals("pending");
-        if (pending.some((p) => !seenProposals.has(p.id))) for (const c of newProposalCards(seenProposals, pending, employees, await office.capabilities())) await tg.send(c.text, c.buttons);
+        if (pending.some((p) => !seenProposals.has(p.id))) for (const c of newProposalCards(seenProposals, pending, employees, await office.capabilities())) await sendProposal(deps, c);
         if (hhmmOf(now) >= morning && sent.morning !== dayOf(now)) { sent.morning = dayOf(now); await tg.send(morningReport(board, quota, employees)); }
         if (hhmmOf(now) >= evening && sent.evening !== dayOf(now)) { sent.evening = dayOf(now); await tg.send(eveningReport(board, quota, employees, lastEvening)); lastEvening = now.getTime(); }
+        await syncQuality(deps, board.tasks, employees);
+        const clients = await office.clients().catch(() => undefined);
+        const notices = (state.qualitySeen ??= new Set());
+        const missing = new Set(clients?.missing.map(c => "client-missing:" + c.id) ?? []);
+        if (clients) for (const key of notices) if (key.startsWith("client-missing:") && !missing.has(key)) notices.delete(key);
+        for (const client of clients?.missing ?? []) {
+          const key = "client-missing:" + client.id;
+          if (!notices.has(key)) { await tg.send(`مجلد العميل ${client.name} مش متاح. مهامه اتوقفت.`); notices.add(key); saveActions(); }
+        }
       } catch (err) { console.error("[bot] office check:", err instanceof Error ? err.message : err); }
       await sleep(30e3);
     }

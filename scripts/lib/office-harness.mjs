@@ -23,7 +23,7 @@ function recorder(calls) {
   });
 }
 
-export function loadOffice({ files = ["web/layout.js", "web/office.js"] } = {}) {
+export function loadOffice({ files = ["web/layout.js", "web/office.js", "web/render/pixel.js"] } = {}) {
   const calls = [];
   const canvas = () => ({ width: 0, height: 0, style: {}, getContext: () => recorder(calls), addEventListener() {}, toDataURL: () => "data:", parentElement: null, appendChild() {}, classList: { toggle() {}, add() {}, remove() {} } });
   const sandbox = {
